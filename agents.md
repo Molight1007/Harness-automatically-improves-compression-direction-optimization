@@ -44,7 +44,7 @@ fault-run report verify-evidence apply`
 | `docs/` | 当前实现与 v4 目标架构（索引见 `docs/README.md`） |
 | `.tmp/` | 临时文件**只准落这里**（gitignore） |
 
-`D:\智能体经验集\` 三份 Word（要求 R / 错误 E / 标准 S）是**跨项目**经验，不是本课题交付物。
+内部经验库的三份 Word（要求 R / 错误 E / 标准 S）是**跨项目**经验，不是本课题交付物。
 拒绝某条建议时注明编号，便于统计哪条出现最多。
 
 ## 九条硬线
@@ -112,7 +112,7 @@ fault-run report verify-evidence apply`
 - 给老师的 Word 交付：`office-docx`
 - 需求不清：`grillme-matt:grill-with-docs` / `to-spec`；实现阶段切回 `superpowers`
 - `self-improving-agent` 的记录**写到 auto-memory，不要在项目根新建 `.learnings/`**——
-  本项目已有 auto-memory + `D:\智能体经验集\` 两套记录，不要长第三套。
+  本项目已有 auto-memory + 内部经验库两套记录，不要长第三套。
 
 已删除且**不要再装回来**：`fix-code`（流程委托给不存在的 `.claude/rules/`，且主张 Grep-first，
 与纪律 ③ 相反）、`python-programmer`（要求 no for-loops / 79 字符 / ruff+uv / 详尽文档，
