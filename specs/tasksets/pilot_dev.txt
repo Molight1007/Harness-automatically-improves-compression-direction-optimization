@@ -1,0 +1,7 @@
+terminal-bench/sparql-university
+terminal-bench/query-optimize
+terminal-bench/count-dataset-tokens
+terminal-bench/raman-fitting
+terminal-bench/install-windows-3.11
+terminal-bench/write-compressor
+terminal-bench/model-extraction-relu-logits

@@ -1,0 +1,33 @@
+{
+  "servers": {
+    "git": {
+      "command": ["uvx", "mcp-server-git", "--repository", "."],
+      "env": {
+        "UV_CACHE_DIR": ".tmp/uv_cache",
+        "UV_TOOL_DIR": ".tmp/uv_tools",
+        "UV_TOOL_BIN_DIR": ".tmp/uv_bin",
+        "TMP": ".tmp/uv_temp",
+        "TEMP": ".tmp/uv_temp"
+      },
+      "read_only": true
+    },
+    "playwright": {
+      "command": ["cmd", "/c", "npx", "-y", "@playwright/mcp@latest", "--headless"],
+      "env": {
+        "npm_config_cache": ".tmp/npm_cache"
+      },
+      "read_only": true
+    },
+    "markitdown": {
+      "command": ["uvx", "markitdown-mcp"],
+      "env": {
+        "UV_CACHE_DIR": ".tmp/uv_cache",
+        "UV_TOOL_DIR": ".tmp/uv_tools",
+        "UV_TOOL_BIN_DIR": ".tmp/uv_bin",
+        "TMP": ".tmp/uv_temp",
+        "TEMP": ".tmp/uv_temp"
+      },
+      "read_only": true
+    }
+  }
+}

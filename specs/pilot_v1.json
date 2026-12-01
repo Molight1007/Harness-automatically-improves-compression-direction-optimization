@@ -1,0 +1,79 @@
+{
+  "schema": 3,
+  "name": "pilot_v1_official_h0",
+  "created_at": "2026-11-07",
+  "source_run": "runs/frozen/tb21-h0-official/run.json",
+  "source_baseline": "runs/live/h0_official_evolution",
+  "purpose": "first improvement comparison against official H0; pilot only, not a paper non-inferiority claim",
+  "benchmark_suite": {
+    "dataset": "terminal-bench/terminal-bench-2-1",
+    "size": 89,
+    "agent": "terminus2:AgentHarness",
+    "rrsi_reference": {
+      "evolve_size": 89,
+      "k": 2,
+      "smoke": ["terminal-bench/extract-elf", "terminal-bench/fix-git"],
+      "ood_dataset": "swe-bench/swe-bench-verified"
+    }
+  },
+  "task_selection_basis": "official H0 3-rep mixed outcomes (0 < passes < 3) and measured cost; selected before candidate evaluation",
+  "reps": 3,
+  "arms": ["H0", "candidate"],
+  "h0_reference_reps": 3,
+  "pilot_dev": [
+    "terminal-bench/sparql-university",
+    "terminal-bench/query-optimize",
+    "terminal-bench/count-dataset-tokens",
+    "terminal-bench/raman-fitting",
+    "terminal-bench/install-windows-3.11",
+    "terminal-bench/write-compressor",
+    "terminal-bench/model-extraction-relu-logits"
+  ],
+  "pilot_validation": [
+    "terminal-bench/sqlite-db-truncate",
+    "terminal-bench/vulnerable-secret"
+  ],
+  "validation_role": "regression guard only: both are 3/3 H0 passes; they are not improvement signal",
+  "pilot_smoke": [
+    "terminal-bench/fix-git"
+  ],
+  "sensitivity_smoke": [
+    "terminal-bench/cancel-async-tasks"
+  ],
+  "holdout": {
+    "pool": "holdout",
+    "size": 27,
+    "use": "final_only"
+  },
+  "ood": {
+    "dataset": "swe-bench/swe-bench-verified",
+    "size": 500,
+    "available": false,
+    "use": "final_only",
+    "reference": "RRSI coding OOD set",
+    "reason": "same agent/dataset family; true OOD requires downloading SWE-bench Verified and separate budget"
+  },
+  "expected_cost_usd": 1.49,
+  "budget_cny": 20,
+  "expected_trials": {
+    "candidate": 27,
+    "sensitivity_candidate": 3,
+    "h0_extra": 0,
+    "total": 30
+  },
+  "stop_rules": {
+    "floor_guard": "if H0 and candidate are both 0 on >=6/7 pilot_dev tasks, declare not measurable and stop",
+    "dev": "stop if candidate loses a task whose H0 majority was pass, net task wins < 3, or agent/infra errors > 2",
+    "validation": "run only after dev signal; stop if either H0-passing validation task regresses",
+    "holdout": "never use for tuning; final-only, separate budget",
+    "max_budget": "abort the pilot if direct API spend exceeds 20 CNY"
+  },
+  "claim_allowed": false,
+  "notes": [
+    "all 89 TB2.1 tasks are split into evolution 60 + holdout 27 + smoke 2",
+    "pilot_smoke uses fix-git (RRSI smoke) but not extract-elf, because extract-elf is in our holdout",
+    "sensitivity_smoke is cancel-async-tasks, the only smoke task with observed variance",
+    "pilot_dev and pilot_validation are disjoint from holdout",
+    "old pilot_v1 based on the stale local H0 snapshot is superseded"
+  ]
+}

@@ -1,0 +1,32 @@
+# 构建产物与本地状态
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# 实验产物（体积大、可重建）
+runs/
+external/
+third_party/
+
+# 文档层：只留本地，不进仓库
+docs/
+论文准备/
+
+# 临时文件
+.tmp/
+*.bak*
+*.log
+
+# 凭据：任何情况下不得入库
+.env
+*.pem
+*.key
+
+# 工具缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
