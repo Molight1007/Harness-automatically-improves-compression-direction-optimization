@@ -1,9 +1,18 @@
 # AGENTS.md
 
 不训练权重，改的是 harness 本身。当前反馈来源是 benchmark verifier 结果与失败 trial。
-当前目标是**产出论文**：被测对象用别人论文里的 agent（官方 Terminus-2 为对标锚点；
-OpenHands / mini-swe-agent 作为强/弱基线）+ 别人的数据集（terminal-bench 2.1），
+**当前目标是产出论文，主张是「同样强、但更短」**：自改进系统只会加代码、不会删，
+我们证明「删掉已被取代的功能 → 净代码 K 显著下降、通过率非劣、每步成本不升」。
+
+被测对象换成 **HGM**（Huxley-Gödel Machine，ICLR 2026 oral）为主底座，
+Terminus-2 留作对标锚点，OpenHands / mini-swe-agent 只作强/弱基线。
+数据集用 HGM 自带的 **SWE-bench Verified 子集 + Polyglot**，不再以 terminal-bench 2.1 为主线；
+terminal-bench 2.1 只在磁盘允许时用于泛化性验证。RRSI 只借**统计口径**
+（固定分母、实测 δ、配对比较、critic 反作弊），不借它的题目与阈值。
 我们的工具是**外层** harness，经适配层接入，不是改用别人的系统。
+
+代码主副本：`github.com/Molight1007/Harness-automatically-improves-compression-direction-optimization`（main）。
+本地工作区就是它的副本，`git status` 应保持干净。
 
 本文件是项目纪律的**唯一权威出处**。
 
@@ -12,9 +21,11 @@ OpenHands / mini-swe-agent 作为强/弱基线）+ 别人的数据集（terminal
 系统 Python **没装 radon**，直接 `python -m evo` 会 ModuleNotFoundError。一律用工作区 venv：
 
 ```
-.venv\Scripts\python.exe -m pytest                 # 51 文件 / 967 用例
+.venv\Scripts\python.exe -m pytest                 # 51 文件 / 970 用例
 .venv\Scripts\python.exe -m evo <子命令> --help    # 36 个子命令
 ```
+
+**本地不跑评测**（铁律）：只跑单元测试与 `--help`，任何 Docker / LLM 调用型实验一律上服务器。
 
 子命令：`version measure scan prestudy ablate ablate-run census traces-merge baseline
 harbor-results harbor-run run simplify workforce simplify-effect incident ai-cleanup ledger state freeze
@@ -35,19 +46,54 @@ fault-run report verify-evidence apply`
 | `evo/contracts/` | 数据契约 |
 | `evo_mcp/` | MCP server（6 只读含 office + 2 F 写工具已接） |
 | `configs/` | 外部 MCP server 示例配置（git/Playwright/markitdown，uvx/npx 可用；核心不依赖） |
-| `tests/` | 51 文件 967 用例 |
-| `specs/terminus2` `vendor/terminus2` | 被测基准规格与源码 |
-| `third_party/rrsi` | 对标论文 RRSI 源码 |
-| `external/` | 数据集、论文 PDF、对标仓库（**gitignore，不要提交**） |
+| `tests/` | 51 文件 970 用例 |
+| `specs/terminus2` `vendor/terminus2` | 对标锚点规格与源码（只读参照） |
+| `specs/tasksets` | 任务集清单与 holdout 划分 |
+| `third_party/rrsi` | 对标论文 RRSI 源码（**gitignore**） |
+| `external/` | HGM 仓库、数据集、论文 PDF、22 个对标仓库（**gitignore，不要提交**） |
 | `runs/` | 实验产物（**gitignore**） |
-| `论文准备/` | 当前论文用文档（索引见 `论文准备/README.md`；历史稿在 `.tmp/archive_docs_20261107/`，**gitignore**） |
-| `docs/` | 当前实现与 v4 目标架构（索引见 `docs/README.md`） |
+| `output/` | 审计报告与图表脚本（**gitignore**，文档层） |
+| `论文准备/` | 论文用文档（**gitignore**，不进仓库） |
+| `docs/` | 实现与架构文档、交接文档（**gitignore**，不进仓库） |
 | `.tmp/` | 临时文件**只准落这里**（gitignore） |
 
 内部经验库的三份 Word（要求 R / 错误 E / 标准 S）是**跨项目**经验，不是本课题交付物。
 拒绝某条建议时注明编号，便于统计哪条出现最多。
 
-## 九条硬线
+## 研究主张：删的是「被取代的功能」
+
+harness 演化是加法：每轮针对眼前失败打补丁。补丁可能是过拟合、低效或针对性解法；
+后来更通用的机制把它的活接走了，但它仍在被调用、测试仍过、经验记录里仍写着「重要」，
+于是没有任何系统会删它。**这类冗余不是死代码：静态工具查不出（它可达、被调用），
+只能靠证据链判定。**
+
+判定四问（全过才删，缺一不可）：
+
+| # | 条件 | 证据 |
+|---|---|---|
+| ① | 替代已存在 | 新机制在同类失败上独立通过 |
+| ② | 关掉后原始失败仍过 | 用该组件**出生时**的失败题回放（R2 冻结样本） |
+| ③ | 回归集全过 | 同仓库/同语言回归题，strict pass@1 不降 |
+| ④ | K 真的降 | `K_lines_nb` 下降；只降物理行不算（纪律 ②） |
+
+顺序不可颠倒：**先替换、后删除**。删掉安全机制却没有可用替代，RRSI 的 critic 直接判 degenerate，
+Auditing（2609.00069）也会归类为 tampering。所以交付的是「替换 + 删除」的净差，不是纯删。
+
+### HGM 题库构成（用来设计测试，不用来调参）
+
+| 子集 | n | 构成 | 用途 |
+|---|---:|---|---|
+| SWE-bench Verified small | 10 | 全 django | 主实验（held-in） |
+| SWE-bench Verified medium | 50 | django 25 + sphinx 25 | sphinx **全部留出** |
+| SWE-bench Verified big | 140 | django 118 + astropy 22 | astropy 远端迁移 |
+| Polyglot small | 10 | 6 门语言 | 冒烟 |
+| Polyglot medium | 50 | java 11 / py 10 / rust 9 / js 8 / go 8 / cpp 4 | 主统计（便宜、语言多） |
+
+**防自己过拟合的三条硬规则**：留出的仓库/语言不参与任何删除决定，只做迁移测试；
+每个候选过一遍 task-specialization 检查（禁止硬编码仓库、路径、答案）；
+结论分仓库、分语言报，不只报总分。
+
+## 十条硬线
 
 | # | 要求 | 判据 |
 |---|---|---|
@@ -59,6 +105,7 @@ fault-run report verify-evidence apply`
 | T2 | 纯压分支 | 非反馈轮每轮额外一次纯压，与 RRSI 共用**同一块**地板 |
 | T3 | 抗泄漏靠 critic | ΔK 只是字节数，不区分内容来源；必须评测前语义级预筛 |
 | T4 | ν 与删除冲突 | 因 ν 准入的组件，`n_prune` 轮内不得成为删除目标 |
+| T5 | 取代判定 | 四问全过才删（替代存在 / 原始失败回放 / 回归 / K 真降）；只删不换 = tampering |
 | A1 | 降本/无效实验/采用率 | 口径须写清基线来源；采用率需 ≥3 位真人 |
 
 ## 开工前 5 问

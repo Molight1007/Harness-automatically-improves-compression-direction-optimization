@@ -1,0 +1,9 @@
+* text=auto
+
+# 二进制
+*.png binary
+*.jpg binary
+*.pyc binary
+
+# 生成物（diff 无意义）
+docs/*.html linguist-generated=true

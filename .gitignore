@@ -15,6 +15,13 @@ third_party/
 # 文档层：只留本地，不进仓库
 docs/
 论文准备/
+output/
+
+# 本地状态
+.cache/
+.workbuddy/
+mcp_calls.jsonl
+steps*.json
 
 # 临时文件
 .tmp/

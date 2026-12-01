@@ -1,0 +1,125 @@
+{
+  "schema": "rrsi_aligned_protocol_v1",
+  "created_at": "2026-11-08",
+  "purpose": "云端正式主表：测试协议逐项对齐 RRSI coding instance，只保留两处例外；对比对象为自比 H0 vs 我们工具产出的简化 harness",
+  "reference": {
+    "paper": "external/papers/txt/rrsi.txt (arXiv:2609.24972v3)",
+    "code": "third_party/rrsi/domains/coding/",
+    "server": "docs/handoff-2026-11-07.md §3-4 (/opt/evo_v4)"
+  },
+  "exceptions_whitelist": [
+    {
+      "id": "E1",
+      "item": "backbone",
+      "rrsi": "vertex_ai/claude-opus-4-8 (proposer / analyst / critic / policy 同模型)",
+      "ours": "deepseek-v4-flash @ https://api.deepseek.com/v1",
+      "why": "用户定案：底座固定 DeepSeek，不与 RRSI 比绝对分数",
+      "disclose_as": "backbone replaced"
+    },
+    {
+      "id": "E2",
+      "item": "candidate harness source",
+      "rrsi": "LLM proposer 在 git worktree 里产出候选 harness",
+      "ours": "evo simplify / workforce 产出的简化 harness（SIM 臂）",
+      "why": "被测对象由我们自己的工具修改；H0 仍是同一个官方 Terminus-2",
+      "disclose_as": "candidate produced by our tool"
+    }
+  ],
+  "note_on_arms": "判定：对照臂换成自比 SIM/EVO/COMBO/PLACEBO/SHARP 是 E2 的直接后果，不算第三处差异。但「对齐」的范围必须限定为评测协议（数据集/k/轮数/判分/统计），不含对比臂集合：RRSI §4.1 的 4 个前作 baseline 是比较对象而非评测口径，候选换来源后它们失去对照意义。论文须单列披露「对比臂集合不同」，不得笼统写「实验与 RRSI 相同」。",
+  "aligned": {
+    "evolve_dataset": {
+      "value": "terminal-bench/terminal-bench-2-1",
+      "n_tasks": 89,
+      "usage": "全 89 题作为 evolve set，不切分；同 RRSI coding adapter.evolve_ids()",
+      "id_source": "runs/frozen/tb21-h0/run.json 的 pools.evolution(60) + pools.holdout(27) + pools.smoke(2) 合并去重"
+    },
+    "h0": "官方 Terminus-2，vendor/terminus2，agent=terminus2:AgentHarness",
+    "k": 2,
+    "T": 20,
+    "candidates_per_round": 2,
+    "evaluation_per_candidate": "全 89 题 ×k=2 = 178 trials，在独立 worktree / subject-root 上跑",
+    "smoke_tasks": ["terminal-bench/extract-elf", "terminal-bench/fix-git"],
+    "ood": {
+      "dataset": "swe-bench/swe-bench-verified",
+      "n_instances": 500,
+      "k": 1,
+      "arms": ["H0", "SIM"],
+      "report": "resolve rate over full 500 denominator + paired per-instance gains/loses/net",
+      "script": "scripts/swe_ood_eval.sh"
+    },
+    "score": {
+      "primary": "strict pass@1, denominator = k × |D|; missing / crashed / timed-out / infra trial = 0, denominator never shrinks",
+      "cost": "policy tokens per trial (input + output)",
+      "infra_rule": "AgentTimeoutError / VerifierTimeoutError 算失败；仅 docker|compose|image|pull|registry|no space left|connection refused|daemon|network 故障算 infra",
+      "invalid_round": "infra missing > 20% 时整轮作废，重测一次",
+      "source": "evo/adapters/harbor_tb21.py:19-40 (逐字照抄 RRSI adapter.py:83-95), evo/application/baseline.py:80-89"
+    },
+    "selection_hyperparameters": {
+      "delta": "测出来的，不是选的：δ = z·sd(同一 H0 两次独立评测的 S 差)，z=2；RRSI 的 0.017 只作参考，不硬编码",
+      "beta0": 0.10,
+      "beta1": 44.5,
+      "w_s": 0.0,
+      "w_c": 15.0,
+      "w_n": 0.5,
+      "b_min": 1,
+      "b_max": 4,
+      "w": 3,
+      "m_draft": 1,
+      "n_prune": 4,
+      "S_star": "历史最佳，不是上一轮",
+      "implementation": "evo evolve-round --delta (required) --s-star --total-rounds --n-prune --stall-window --m-draft --b-min --b-max",
+      "non_compensatory": "分数 / 成本 / 泄漏为「与」关系，高分不能补成本超支"
+    },
+    "statistics": {
+      "bootstrap": "按任务（非 trial）配对 bootstrap 10,000 次，percentile 95% CI",
+      "implementation": "evo compare --n-boot 10000 --alpha 0.05 (+ Bonferroni family-size)",
+      "independent_repetition": "整条链独立重跑两次，只重抽 proposer / 简化随机性；两臂在相同 splits 上评测",
+      "hyperparameter_freeze": "所有超参在看到 held-out / OOD 前固定，不做 sweep"
+    },
+    "same_window": "H0 与 SIM 臂在同一窗口、同一工具环境、同一 judge、同一 trial 数评测；容器在臂之间销毁重建",
+    "holdout_extra": "判定：取消。全 89 题作为 evolve set 后，原 27 题 holdout 已被演化/选择过程看见，不再 unseen，继续称 held-out 属自欺。正式主表只留 SWE-V 作 OOD（RRSI coding 域本来也没有 ID held-out）。当前 split_pools 硬要求 smoke/evolution/holdout 三池且总数=89 (protocol.py:62-83)，pool_ids 拒绝空 holdout（docs/handoff-2026-11-07.md 坑 2），这是工具未完成的结构性约束，待工具完成再切到全 89。",
+    "statistical_extras": "判定：Bonferroni 不算已启用的更严项——compare --family-size 默认 1，bonferroni_alpha 返回原 alpha，method='none' (cli.py:3372, compare.py:173)，主表天然是未校正 95% CI，与 RRSI 一致；校正只放附录敏感性分析。固定种子保留（零成本、不改分母），但 --seed 多义，须逐命令写死。ΔK 保留为主终点，但归类为「我们的新增列」，不是对齐项，结果表须区分对齐列与自有列。",
+    "repetition": "判定：题目分池与 bootstrap 种子两次都固定，只重抽候选生成随机性——这是 RRSI Table 7 明文规定 (rrsi.txt:1292-1296)，不是偏好。具体：freeze --seed=0 固定（split_pools, protocol.py:76）、compare --seed=0 固定（bootstrap, stats.py:51）；--shuffle-seed 属于 diagnose 的 prompt 排序 (cli.py:1373)，不是演化随机源，不动。⚠ 当前做不到：SIM 臂 batch_mode='static'，plan_batch 只在 mode='random' 时用 seed (simplify_arm.py:221-231, 551-557)，故 SIM 是确定性的，两次重跑会退化成重复测量；该要求保留但标注「待工具完成后启用」。"
+  },
+  "verdict": {
+    "primary_claim": "在我们的固定 DeepSeek 底座与 TB2.1 上，简化后能力不劣且净代码下降",
+    "conditions": [
+      "配对 bootstrap 95% CI 下界 ≥ -margin (预注册 0.10) → non_inferior",
+      "ΔK(k_lines_nb) < 0 且可归因",
+      "token / cost 不高于 H0",
+      "两次独立重跑方向一致",
+      "SWE-V OOD 不退化（两臂配对 net ≥ 0）",
+      "所有 holdout 题不退化"
+    ],
+    "forbidden_claims": ["比 RRSI 好", "绝对分数更高", "更泛化（无 OOD 证据时）"],
+    "wording": "「没测出退化」≠「没有影响」；任何 Δ 必须带 n 与区间"
+  },
+  "result_table_columns": [
+    "arm", "n_tasks", "k", "strict_pass_at_1", "delta_S", "ci_low", "ci_high",
+    "non_inferior", "K_lines_nb", "delta_K", "tokens_per_trial", "cost_usd",
+    "swe_v_resolve_rate", "swe_v_paired_net", "run_rep"
+  ],
+  "cloud_commands": {
+    "_note": "以下为协议模板，不在本地执行；测试开/停须先经用户确认。",
+    "env": "export DEEPSEEK_API_KEY=$(cat /root/.deepseek_key) && cd /opt/evo_v4",
+    "harbor_config": "--config /opt/evo/.tmp/fast_tmux_linux.yaml --environment-build-timeout-multiplier 10",
+    "step1_h0_baseline": ".venv/bin/python -m evo harbor-run --dataset terminal-bench/terminal-bench-2-1 --tasks <89 ids> --reps 2 --concurrency 10 --subject-root vendor/terminus2 --jobs-dir runs/rrsi_v1/jobs --job-name h0_base --log runs/rrsi_v1/logs/h0_base.log",
+    "step2_h0_repeat": "同一命令换 --job-name h0_base2（用于 δ 校准）",
+    "step3_delta": ".venv/bin/python scripts/calibrate_delta.py runs/rrsi_v1/jobs/h0_base runs/rrsi_v1/jobs/h0_base2 --z 2",
+    "step4_rounds": "T=20，每轮 2 候选，各跑全 89×k=2；由 evo evolve-round 按 --delta 判定接受",
+    "step5_compare": ".venv/bin/python -m evo compare --reference <h0 jsonl> --candidate <sim jsonl> --run runs/rrsi_v1 --n-boot 10000 --k 2 --out runs/rrsi_v1/compare.json",
+    "step6_ood": "bash scripts/swe_ood_eval.sh <h0_harness_dir> <sim_harness_dir> 8",
+    "step7_repeat": "整条链用第二个 seed 重跑一遍，产出 run_rep=2 的同表行"
+  },
+  "resolved_judgments": {
+    "sim_harness_path": "<--work>/batch/terminus2 —— simplify_arm.py:565 用 work/'batch'/source.name，source=vendor/terminus2，天然满足 swe_ood_eval.sh 的目录名校验，不必再猜",
+    "task_ids": "冻结 manifest 三池合并即可（Pools.all_ids = smoke+evolution+holdout = 89，protocol.py:58-59），不另造题库",
+    "swe_registry": "云端一次性环境检查，不是协议项；首次执行用单题 dry-run 确认，本地不需要环境",
+    "randomness": "见 aligned.repetition：freeze/compare 种子固定，候选随机性待工具完成后才存在"
+  },
+  "tool_blockers_before_any_test": [
+    "A: split_pools 强制三池、pool_ids 拒绝空 holdout ⇒ 全 89 evolve 目前做不到，需工具侧改 Protocol 或手写 manifest",
+    "B: SIM 臂 static 模式确定性、无 proposer 随机源 ⇒ 两次独立重跑测不出 search uncertainty，只能测评测噪声"
+  ],
+  "launch_conclusion": "工具未完成前启动测试无意义；协议先对齐，待 A/B 解决后再启动"
+}
