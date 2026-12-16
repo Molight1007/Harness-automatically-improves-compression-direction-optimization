@@ -208,9 +208,23 @@ def target_spans(sources: dict[str, str], targets: list[dict]) -> list[dict]:
     return out
 
 
-def check_target_changes(before: dict[str, str], after: dict[str, str], targets: list[dict]) -> list[str]:
-    """Apply gate: only declared target files changed; every declared target actually changed."""
+def refresh_targets(sources: dict[str, str], targets: list[dict]) -> list[dict]:
+    """Update declared target spans to the current AST spans of their named symbols."""
+    out: list[dict] = []
+    for t in targets:
+        t2 = dict(t)
+        if not t2.get("new") and t2.get("symbol") and t2.get("path") in sources:
+            info = target_spans(sources, [t2])[0]
+            if info.get("actual"):
+                t2["start"], t2["end"] = info["actual"]
+        out.append(t2)
+    return out
+
+
+def check_target_changes(before: dict[str, str], after: dict[str, str], targets: list[dict]) -> tuple[list[str], list[str]]:
+    """Apply gate: only declared target files changed (hard); unchanged existing targets are warnings."""
     errs: list[str] = []
+    warns: list[str] = []
     allowed = {t["path"] for t in targets}
     changed = {p for p in before if after.get(p) != before[p]} | (set(after) - set(before))
     extra = changed - allowed
@@ -219,14 +233,54 @@ def check_target_changes(before: dict[str, str], after: dict[str, str], targets:
     for t in targets:
         path = t["path"]
         if path not in changed:
-            errs.append(f"声明目标未实际改动: {path}")
-        if t.get("new") and path not in after:
-            errs.append(f"声明新增但未创建文件: {path}")
+            if t.get("new"):
+                errs.append(f"声明新增但未创建文件: {path}")
+            else:
+                warns.append(f"声明目标未实际改动: {path}:{t.get('symbol', '')}")
         if t.get("new") and path in before:
             errs.append(f"声明新增但原已存在: {path}")
     if not changed:
         errs.append("diff 应用后没有任何改动")
-    return errs
+    return errs, warns
+
+
+def signature_changes(before: dict[str, str], after: dict[str, str]) -> list[dict]:
+    """Signatures (file:qualname -> args) that exist in both trees and differ."""
+    sb, sa = verify.signatures(before), verify.signatures(after)
+    out: list[dict] = []
+    for key in sorted(set(sb) & set(sa)):
+        if sb[key] != sa[key]:
+            out.append({"symbol": key, "before": sb[key], "after": sa[key]})
+    return out
+
+
+def _declared_symbol(targets: list[dict], key: str) -> bool:
+    path, _, qual = key.partition(":")
+    qual_last = qual.split(".")[-1]
+    for t in targets:
+        if t.get("path") != path:
+            continue
+        sym = str(t.get("symbol") or "").strip()
+        if not sym:
+            return True
+        if sym == qual or sym == qual_last or sym.split(".")[-1] == qual_last:
+            return True
+        if qual.startswith(sym + "."):
+            return True
+    return False
+
+
+def check_signature_gate(before: dict[str, str], after: dict[str, str], targets: list[dict]) -> tuple[list[str], list[str]]:
+    """Signature changes in undeclared symbols block; declared ones are reported as warnings."""
+    errs: list[str] = []
+    warns: list[str] = []
+    for item in signature_changes(before, after):
+        desc = f"{item['symbol']}: ({item['before']}) -> ({item['after']})"
+        if _declared_symbol(targets, item["symbol"]):
+            warns.append(f"接口签名变化（已声明目标）: {desc}")
+        else:
+            errs.append(f"接口签名变化未在方案中声明: {desc}")
+    return errs, warns
 
 
 def check_tools_load(root: Path) -> tuple[bool, str]:

@@ -53,7 +53,7 @@ def _prepare(root: Path, out: Path, entries: list[str], max_chars: int):
         print(f"entry not found: {missing}", file=sys.stderr)
         return None
     out.mkdir(parents=True, exist_ok=True)
-    index = prep.build_index(sources, entries)
+    index = prep.build_index(sources, entries, tests=prep.collect_tests(root))
     chunks = prep.make_chunks(index, sources, max_chars)
     prep.assert_coverage(chunks, sources)
     v3util.save_json(out / "00_excluded.json", excluded)
@@ -85,8 +85,8 @@ def _stage_s1(client, sources, s0, chunks, out, raw_dir, entries: list[str] | No
     return data
 
 
-def _stage_s2(client, sources, s1, out, raw_dir):
-    data = impl_mod.build(client, s1, sources, raw_dir)
+def _stage_s2(client, sources, s1, out, raw_dir, s0=None):
+    data = impl_mod.build(client, s1, sources, raw_dir, harness_map=s0)
     v3util.save_json(out / "02_impl_findings.json", data)
     (out / "02_impl_findings.md").write_text(impl_mod.markdown(data), encoding="utf-8")
     print(f"stage S2: {len(data['inefficiencies'])} inefficiency finding(s)")
@@ -149,7 +149,7 @@ def _read_only(args, last_stage: str) -> int:
         s1 = _stage_s1(client, sources, s0, chunks, out, raw_dir, entries=list(args.entry))
         if last_stage == "s1":
             return 0
-        _stage_s2(client, sources, s1, out, raw_dir)
+        _stage_s2(client, sources, s1, out, raw_dir, s0=s0)
         return 0
     except v3util.StageError as exc:
         print(f"stage failed: {exc}", file=sys.stderr)
@@ -185,16 +185,20 @@ def _restore_py(root: Path, before: dict[str, str]) -> None:
             target.write_text(text, encoding="utf-8")
 
 
-def _apply_one(root: Path, out: Path, client: llm.Client, sol: dict, idx: int, excluded_paths: set[str]) -> dict:
+def _apply_one(
+    root: Path, out: Path, client: llm.Client, sol: dict, idx: int,
+    excluded_paths: set[str], problem: dict | None = None,
+    behavior_base: dict | None = None,
+) -> dict:
     sol = dict(sol)
     targets = [gates.normalize_target(t) for t in sol.get("targets", [])]
-    sol["targets"] = targets
     res = {
         "problem_id": sol.get("problem_id", ""), "type": sol.get("type", ""),
         "targets": targets, "applied": False, "reason": "",
         "changed_files": [], "new_files": [], "attempts": 0,
         "normalized": [], "warnings": [], "target_spans": [], "delta_k": 0,
         "generalization": str(sol.get("generalization") or ""), "review": {},
+        "signature_changes": [], "behavior_tests": {},
     }
     if not targets:
         res["reason"] = "方案没有 targets"
@@ -208,17 +212,29 @@ def _apply_one(root: Path, out: Path, client: llm.Client, sol: dict, idx: int, e
     if errs:
         res["reason"] = "保护门: " + "；".join(errs[:4])
         return res
+    targets = gates.refresh_targets(sources_now, targets)
+    res["targets"] = targets
+    sol["targets"] = targets
+    locs = [
+        f"{t['path']}:{t['start']}"
+        for t in targets
+        if not t.get("new") and int(t.get("start") or 0) > 0
+    ]
+    call_context = v3util.callsite_context(sources_now, locs, max_chars=2500, max_sites=4)
     allowed = {t["path"] for t in targets}
     feedback = ""
-    for attempt in (1, 2):
+    for attempt in (1, 2, 3):
         res["attempts"] = attempt
         try:
-            raw = rewrite.propose_diff(client, sources_now, sol, feedback=feedback)
+            raw = rewrite.propose_diff(
+                client, sources_now, sol, feedback=feedback, problem=problem,
+                call_context=call_context,
+            )
         except llm.LLMError as exc:
             res["reason"] = f"生成 diff 失败: {exc}"
             feedback = ""
             continue
-        tag = f"s4-{idx:02d}" if attempt == 1 else f"s4-{idx:02d}-retry"
+        tag = f"s4-{idx:02d}" if attempt == 1 else f"s4-{idx:02d}-retry" + ("" if attempt == 2 else str(attempt - 1))
         v3util.dump_raw(out / "raw", f"{tag}", raw)
         diff = rewrite.extract_diff_multi(raw)
         (out / "raw").mkdir(parents=True, exist_ok=True)
@@ -246,7 +262,11 @@ def _apply_one(root: Path, out: Path, client: llm.Client, sol: dict, idx: int, e
             feedback = res["reason"]
             continue
         try:
-            rev = review.review_change(client, sol, norm.diff, out / "raw", f"{idx:02d}-{attempt}")
+            rev_ctx = review.build_context(sources_now, {**sources_now, **norm.texts}, targets)
+            rev = review.review_change(
+                client, sol, norm.diff, out / "raw", f"{idx:02d}-{attempt}",
+                problem=problem, context=rev_ctx,
+            )
         except v3util.StageError as exc:
             res["reason"] = f"审查门调用失败: {exc}"
             feedback = "审查步骤没有拿到合法结果，请重新给出这份改动。"
@@ -271,7 +291,8 @@ def _apply_one(root: Path, out: Path, client: llm.Client, sol: dict, idx: int, e
             if not (p.startswith("tests/") or "/tests/" in p)
         }
 
-        errs = gates.check_target_changes(before_py, after_py, targets)
+        errs, warns = gates.check_target_changes(before_py, after_py, targets)
+        res["warnings"].extend(warns)
         if not errs:
             errs.extend(gates.check_protected_intact(before_py, after_py))
         if not errs:
@@ -293,6 +314,17 @@ def _apply_one(root: Path, out: Path, client: llm.Client, sol: dict, idx: int, e
             hits += gates.removed_file_refs(prod_after, gone)
             if hits:
                 errs.append("断链门: 被删符号/文件仍有引用 " + "；".join(hits[:3]))
+        sig_errs, sig_warns = gates.check_signature_gate(before_py, after_py, targets)
+        res["signature_changes"] = gates.signature_changes(before_py, after_py)
+        res["warnings"].extend(sig_warns)
+        if not errs:
+            errs.extend(sig_errs)
+        if not errs and behavior_base and behavior_base.get("available"):
+            test_res = verify.run_behavior_tests(root)
+            res["behavior_tests"] = test_res
+            reg = verify.test_regression(behavior_base, test_res)
+            if reg:
+                errs.append("行为回归门: " + "；".join(reg[:3]))
         if errs:
             _restore_py(root, before_py)
             res["reason"] = "；".join(errs)
@@ -329,7 +361,7 @@ def cmd_compress(args: argparse.Namespace) -> int:
     try:
         s0 = _stage_s0(client, sources, index, chunks, out, raw_dir)
         s1 = _stage_s1(client, sources, s0, chunks, out, raw_dir, entries=list(args.entry))
-        s2 = _stage_s2(client, sources, s1, out, raw_dir)
+        s2 = _stage_s2(client, sources, s1, out, raw_dir, s0=s0)
         s3 = _stage_s3(client, sources, s1, s2, out, raw_dir, hints)
     except v3util.StageError as exc:
         print(f"stage failed: {exc}", file=sys.stderr)
@@ -361,13 +393,30 @@ def cmd_compress(args: argparse.Namespace) -> int:
 
     patch.snapshot(root, out / "backup")
     before_tree = prep.read_py(root)
+    behavior_base = verify.run_behavior_tests(root)
     excluded_paths = {e["path"] for e in excluded}
     uncovered = set(s0.get("uncovered_files", [])) | set(s1.get("uncovered_files", [])) | set(s2.get("uncovered_files", []))
     excluded_paths |= uncovered
     results: list[dict] = []
+    problem_by_id = {p["problem_id"]: p for p in solve._problems(s1, s2)}
+    ordered = solve.plan_apply_order(s3["solutions"])
     try:
-        for i, sol in enumerate(s3["solutions"], 1):
-            res = _apply_one(root, out, client, sol, i, excluded_paths)
+        for i, sol in enumerate(ordered, 1):
+            if sol.get("_skip_reason"):
+                res = {
+                    "problem_id": sol.get("problem_id", ""), "type": sol.get("type", ""),
+                    "targets": sol.get("targets", []), "applied": False,
+                    "reason": sol["_skip_reason"], "changed_files": [], "new_files": [],
+                    "attempts": 0, "normalized": [], "warnings": [], "target_spans": [],
+                    "delta_k": 0, "generalization": str(sol.get("generalization") or ""),
+                    "review": {}, "signature_changes": [], "behavior_tests": {},
+                }
+            else:
+                problem = problem_by_id.get(str(sol.get("problem_id") or ""))
+                res = _apply_one(
+                    root, out, client, sol, i, excluded_paths,
+                    problem=problem, behavior_base=behavior_base,
+                )
             results.append(res)
             ledger.append(out / "ledger.jsonl", {
                 "stage": "S4", "problem_id": res["problem_id"], "type": res["type"],
@@ -384,13 +433,16 @@ def cmd_compress(args: argparse.Namespace) -> int:
         return 5
 
     after_tree = prep.read_py(root)
-    (out / "04_edit.patch").write_text(gates.tree_diff(before_tree, after_tree), encoding="utf-8")
+    edit_diff = gates.tree_diff(before_tree, after_tree)
+    (out / "04_edit.patch").write_text(edit_diff, encoding="utf-8")
 
     after_eval = verify.evaluate(root)
     layers = after_eval["layers"]
     by_layer = {l["layer"]: l for l in layers}
     passed = bool(by_layer.get("compile", {}).get("passed")) and bool(by_layer.get("import", {}).get("passed"))
     applied = [r for r in results if r["applied"]]
+    status = "applied" if applied else "nothing_applied"
+    edit_diff_text = edit_diff
     if not passed:
         patch.restore(root, out / "backup")
         status = "reverted_static_failure"
@@ -400,16 +452,50 @@ def cmd_compress(args: argparse.Namespace) -> int:
                 r["reverted"] = True
         applied = []
         after_eval = verify.evaluate(root)
+        edit_diff_text = ""
         (out / "04_edit.patch").write_text("", encoding="utf-8")
-    elif applied:
-        status = "applied"
-    else:
-        status = "nothing_applied"
+
+    final_tests: dict = {}
+    if passed and behavior_base.get("available"):
+        final_tests = verify.run_behavior_tests(root)
+        if applied and verify.test_regression(behavior_base, final_tests):
+            patch.restore(root, out / "backup")
+            status = "reverted_behavior_failure"
+            for r in results:
+                if r.get("applied"):
+                    r["applied"] = False
+                    r["reverted"] = True
+            applied = []
+            after_eval = verify.evaluate(root)
+            edit_diff_text = ""
+            (out / "04_edit.patch").write_text("", encoding="utf-8")
+
+    overall: dict = {}
+    if passed and len(applied) >= 2:
+        applied_solutions = [sol for sol, r in zip(ordered, results) if r.get("applied")]
+        try:
+            overall = review.review_overall(client, applied_solutions, edit_diff_text, out / "raw")
+        except v3util.StageError as exc:
+            overall = {
+                "verdict": "allow", "reason": f"整体审查调用失败，未拦截：{exc}",
+                "suggested_fix": "none", "skipped": True,
+            }
+        if overall.get("verdict") == "reject":
+            patch.restore(root, out / "backup")
+            status = "reverted_overall_review"
+            for r in results:
+                if r.get("applied"):
+                    r["applied"] = False
+                    r["reverted"] = True
+            applied = []
+            after_eval = verify.evaluate(root)
+            (out / "04_edit.patch").write_text("", encoding="utf-8")
+    layers = after_eval["layers"]
     v3util.save_json(out / "04_check.json", results)
 
     after_k = after_eval["measured"]["k_lines_nb"]
     removed = []
-    for sol, res in zip(s3["solutions"], results):
+    for sol, res in zip(ordered, results):
         if not res["applied"]:
             continue
         for t in sol.get("targets", []):
@@ -426,8 +512,12 @@ def cmd_compress(args: argparse.Namespace) -> int:
         "delta_k_lines_nb": after_k - before_k,
         "solutions_total": n_sol,
         "applied": len(applied),
-        "reverted": status == "reverted_static_failure",
+        "reverted": status in ("reverted_static_failure", "reverted_overall_review", "reverted_behavior_failure"),
         "design_flaws": len(s3["design_flaws"]),
+        "overall_review": overall,
+        "baseline_tests": behavior_base,
+        "behavior_tests": final_tests,
+        "apply_order": [str(s.get("problem_id") or "") for s in ordered],
         "results": results,
         "layers": layers,
         "meter": client.meter.as_dict(),
@@ -450,7 +540,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     data = json.loads(path.read_text(encoding="utf-8"))
     keep = {k: data.get(k) for k in (
         "status", "before_k", "after_k", "delta_k_lines_nb", "solutions_total",
-        "applied", "design_flaws", "meter", "error",
+        "applied", "design_flaws", "apply_order", "overall_review", "meter", "error",
     ) if k in data}
     print(json.dumps(keep, indent=2, ensure_ascii=False))
     for r in data.get("results", []):

@@ -9,12 +9,17 @@ from __future__ import annotations
 
 import ast
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from squeeze import k as kmod
+
+_FAILED_RE = re.compile(r"^FAILED\s+(\S+)")
 
 
 @dataclass
@@ -113,3 +118,82 @@ def signatures(sources: dict[str, str]) -> dict[str, str]:
                         add(sub, f"{node.name}.")
 
     return out
+
+
+def _has_tests(root: Path) -> bool:
+    tdir = root / "tests"
+    if not tdir.is_dir():
+        return False
+    return any(
+        p.name.startswith("test_") or p.name.endswith("_test.py")
+        for p in tdir.rglob("*.py")
+    )
+
+
+def run_behavior_tests(root: Path, timeout: int = 300) -> dict:
+    """Run the tree's own offline pytest suite when tests/ has test files (Layer-2 check)."""
+    if not _has_tests(root):
+        return {
+            "available": False, "ok": True, "exit_code": 0,
+            "failed_names": [], "detail": "no tests under tests/",
+        }
+    basetemp = tempfile.mkdtemp(prefix="squeeze_pytest_")
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "pytest", "-q", "-rf",
+                "-p", "no:cacheprovider", "--basetemp", basetemp,
+            ],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env={**os.environ, "PYTHONPATH": str(root), "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "available": True, "ok": False, "exit_code": -1,
+            "failed_names": ["timeout"], "detail": f"pytest timeout after {timeout}s",
+        }
+    finally:
+        shutil.rmtree(basetemp, ignore_errors=True)
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    failed: list[str] = []
+    for line in output.splitlines():
+        m = _FAILED_RE.match(line.strip())
+        if m and m.group(1) not in failed:
+            failed.append(m.group(1))
+    lines = [ln.strip() for ln in output.strip().splitlines() if ln.strip()]
+    summary = ""
+    for line in reversed(lines):
+        if re.search(r"\b\d+ (?:passed|failed|errors?|skipped|deselected)\b", line):
+            summary = line
+            break
+    detail = (summary or (lines[-1] if lines else ""))[:300]
+    return {
+        "available": True, "ok": proc.returncode == 0, "exit_code": proc.returncode,
+        "failed_names": failed[:20], "detail": detail,
+    }
+
+
+def test_regression(before: dict, now: dict) -> list[str]:
+    """Errors introduced by a change relative to the baseline test snapshot."""
+    if not before.get("available") or not now.get("available"):
+        return []
+    if now.get("ok"):
+        return []
+    base_failed = set(before.get("failed_names") or [])
+    now_failed = set(now.get("failed_names") or [])
+    if before.get("ok"):
+        names = sorted(now_failed) or [now.get("detail") or "pytest failed"]
+        return [f"改动前通过、改动后失败: {', '.join(names[:4])}"]
+    new = sorted(now_failed - base_failed)
+    if new:
+        return [f"改动后新增失败: {', '.join(new[:4])}"]
+    if not now_failed and not base_failed:
+        if (
+            before.get("exit_code") != now.get("exit_code")
+            or before.get("detail") != now.get("detail")
+        ):
+            return [f"测试结果劣化: {now.get('detail', '')}"]
+    return []

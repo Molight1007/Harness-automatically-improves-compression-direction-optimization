@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from squeeze import audit, cli, gates, impl, k, llm, normalize, review, rewrite, solve, v3util
+from squeeze import audit, cli, gates, impl, k, llm, normalize, prep, review, rewrite, solve, v3util, verify
 
 
 # ------------------------------------------------------------------ k
@@ -357,9 +357,9 @@ def test_apply_one_blocks_review_reject_and_retries(tmp_path):
         "change": "删除无调用的示例函数", "why_it_works": "没有任何引用", "generalization": "通用删除",
     }
 
-    blocked = cli._apply_one(root, tmp_path / "out1", _SeqClient([raw, reject, raw, reject]), sol, 1, set())
+    blocked = cli._apply_one(root, tmp_path / "out1", _SeqClient([raw, reject, raw, reject, raw, reject]), sol, 1, set())
     assert not blocked["applied"]
-    assert blocked["attempts"] == 2
+    assert blocked["attempts"] == 3
     assert "审查门" in blocked["reason"]
     assert blocked["review"]["verdict"] == "reject"
     assert "unused_helper" in (root / "coding_agent.py").read_text(encoding="utf-8")
@@ -382,11 +382,14 @@ def test_prompts_are_neutral_and_share_review_method():
         "S0_MERGE": harnessmap._SYSTEM_MERGE,
         "S1": audit._SYSTEM,
         "S1_MISSING": audit._MISSING_SYSTEM,
+        "S1_UNCLAIMED": audit._UNCLAIMED_SYSTEM,
         "S2": impl._SYSTEM,
+        "S2_WORKFLOW": impl._WORKFLOW_SYSTEM,
         "S2_CONSOLIDATE": impl._CONSOLIDATE_SYSTEM,
         "S3": solve._SYSTEM,
         "S3_CONVERT": solve._CONVERT_ADDON,
         "S4_REVIEW": review._SYSTEM,
+        "S4_OVERALL": review._SYSTEM_OVERALL,
     }
     forbidden = ("harness", "coding agent", "coding-agent", "解题", "模型能看到", "评分")
     for name, text in prompts.items():
@@ -394,4 +397,305 @@ def test_prompts_are_neutral_and_share_review_method():
             assert bad not in text, f"{name} 出现 {bad}"
     for name in ("S1", "S2", "S3"):
         assert "审查方法" in prompts[name]
-    assert sum(len(x) for x in prompts.values()) < 8000
+    assert sum(len(x) for x in prompts.values()) < 12000
+
+
+# ------------------------------------------------------------------ v5: coverage, low_value, workflow, plan, gates
+
+
+class _RecClient:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls: list[dict] = []
+
+    def ask(self, system, user, tag="", max_tokens=None):
+        self.calls.append({"system": system, "user": user, "tag": tag, "max_tokens": max_tokens})
+        return self.replies[min(len(self.calls) - 1, len(self.replies) - 1)]
+
+
+def test_audit_unclaimed_symbols_detects_missing_card():
+    sources = {"a.py": "def dead():\n    return 1\n\n\ndef used():\n    return 2\n"}
+    entries = [{"where": ["a.py:4-5"], "code_blocks": []}]
+    missing = audit.unclaimed_symbols(sources, entries)
+    assert [m["symbol"] for m in missing] == ["dead"]
+
+
+def test_audit_build_claims_uncovered_symbols_and_records_low_value(tmp_path):
+    sources = {
+        "a.py": (
+            "def dead_helper():\n    return 1\n\n\n"
+            "def used():\n    return 2\n\n\n"
+            "def wrap():\n    return used()\n"
+        )
+    }
+    chunks = [{
+        "id": "c1", "files": ["a.py"], "parts": [{"path": "a.py", "start": 1, "end": 10}],
+        "chars": len(sources["a.py"]), "neighbors": [],
+    }]
+    harness_map = {
+        "functions": [{"id": "F1", "name": "used", "purpose": "p", "where": ["a.py:5-6"]}],
+        "workflow": [],
+    }
+    chunk_reply = json.dumps({
+        "functions": [{
+            "id": "F1", "name": "used", "contract": "c", "call_path": "a.py:5",
+            "verdict": "active", "replaced_by": "none",
+            "code_blocks": [{"where": "a.py:5-6", "does": "d"}], "relations": [],
+        }],
+        "useless": [],
+        "low_value": [{
+            "name": "wrap", "where": "a.py:9-10", "contract": "只转发 used",
+            "why_low_value": "没有增加任何信息的简单包装", "action": "rewrite", "evidence": "a.py:10",
+        }],
+    }, ensure_ascii=False)
+    unclaimed_reply = json.dumps({
+        "functions": [{
+            "id": "", "name": "死代码辅助", "purpose": "未使用", "contract": "无消费方",
+            "call_path": "none", "verdict": "unwired", "replaced_by": "none",
+            "code_blocks": [{"where": "a.py:1-2", "does": "返回常量"}], "relations": [],
+        }]
+    }, ensure_ascii=False)
+    client = _RecClient([chunk_reply, unclaimed_reply])
+    out = audit.build(client, harness_map, chunks, sources, tmp_path, entries=["a.py"])
+    assert len(client.calls) == 2
+    assert "未覆盖符号清单" in client.calls[1]["user"] and "dead_helper" in client.calls[1]["user"]
+    assert len(out["uncovered_symbols"]) == 0
+    assert len(out["low_value"]) == 1 and out["low_value"][0]["kind"] == "low_value"
+    assert out["low_value"][0]["action"] == "rewrite"
+    assert any(f["name"] == "死代码辅助" and f["status"] == "unwired" for f in out["functions"])
+
+
+def test_audit_records_unclaimed_symbols_when_claim_reply_is_wrong(tmp_path):
+    sources = {"a.py": "def dead():\n    return 1\n\n\ndef used():\n    return 2\n"}
+    chunks = [{
+        "id": "c1", "files": ["a.py"], "parts": [{"path": "a.py", "start": 1, "end": 5}],
+        "chars": len(sources["a.py"]), "neighbors": [],
+    }]
+    harness_map = {"functions": [{"id": "F1", "name": "used", "purpose": "p", "where": ["a.py:4-5"]}], "workflow": []}
+    chunk_reply = json.dumps({
+        "functions": [{
+            "id": "F1", "name": "used", "contract": "c", "call_path": "a.py:4",
+            "verdict": "active", "replaced_by": "none",
+            "code_blocks": [{"where": "a.py:4-5", "does": "d"}], "relations": [],
+        }],
+        "useless": [], "low_value": [],
+    }, ensure_ascii=False)
+    off_target_reply = json.dumps({
+        "functions": [{
+            "id": "F1", "contract": "c", "call_path": "a.py:4", "verdict": "active",
+            "replaced_by": "none", "code_blocks": [{"where": "a.py:4-5", "does": "d"}], "relations": [],
+        }]
+    }, ensure_ascii=False)
+    client = _RecClient([chunk_reply, off_target_reply])
+    out = audit.build(client, harness_map, chunks, sources, tmp_path, entries=["a.py"])
+    assert [s["symbol"] for s in out["uncovered_symbols"]] == ["dead"]
+    assert "a.py" in out["uncovered_files"]
+
+
+def test_workflow_review_reports_cross_function_waste(tmp_path):
+    sources = {
+        "m.py": "def build_history():\n    return 'h'\n\n\ndef send(msgs):\n    return msgs\n",
+    }
+    workflow = [
+        {"step": 1, "when": "开始", "what": "构建历史", "where": "m.py:1", "functions": ["F1"]},
+        {"step": 2, "when": "每轮", "what": "发送历史并截断", "where": "m.py:5", "functions": ["F2"]},
+    ]
+    audit_data = {"functions": [
+        {"id": "F1", "name": "建历史", "contract": "c1", "where": ["m.py:1-2"], "status": "active"},
+        {"id": "F2", "name": "发送", "contract": "c2", "where": ["m.py:5-6"], "status": "active"},
+    ]}
+    impls = [{"function_id": "F1", "logic": "每轮重新拼接", "contract_check": "ok", "llm_calls": []}]
+    reply = json.dumps({"workflow_inefficiencies": [{
+        "kind": "duplicate", "where": "m.py:1", "what": "历史每轮重复构建后又被下游截断",
+        "why": "同一信息构建两次", "better": "只构建一次并传原对象", "gain": "unknown", "functions": ["F1", "F2"],
+    }]}, ensure_ascii=False)
+    client = _SeqClient([reply])
+    out = impl.workflow_review(client, workflow, audit_data, impls, [], sources, tmp_path)
+    assert len(out) == 1 and out[0]["kind"] == "duplicate"
+    assert out[0]["function_id"] == "F1,F2"
+    assert "构建历史" in client.calls[0]["user"]
+
+
+def test_callsite_context_shows_callers_and_skips_tests():
+    sources = {
+        "m.py": "def f():\n    return 1\n\n\ndef g():\n    return f()\n",
+        "tests/test_m.py": "def test_f():\n    return f()\n",
+    }
+    ctx = v3util.callsite_context(sources, ["m.py:2"])
+    assert "调用 f" in ctx and "m.py:6" in ctx
+    assert "tests/test_m.py" not in ctx
+
+
+def test_batch_validate_enforces_type_by_kind():
+    base = {
+        "targets": [{"path": "a.py", "symbol": "f", "start": 1, "end": 2}],
+        "change": "c", "contract": "same", "why_it_works": "w", "generalization": "g",
+    }
+    v_useless = solve._batch_validate({"U1": "useless_function"})
+    bad = dict(base, problem_id="U1", type="tool_or_flow")
+    assert any("useless_function" in e for e in v_useless({"solutions": [bad], "design_flaws": []}))
+    ok = dict(base, problem_id="U1", type="delete")
+    assert v_useless({"solutions": [ok], "design_flaws": []}) == []
+
+    v_low = solve._batch_validate({"U2": "low_value"})
+    assert any("low_value" in e for e in v_low({"solutions": [dict(base, problem_id="U2", type="tool_or_flow")], "design_flaws": []}))
+    assert v_low({"solutions": [dict(base, problem_id="U2", type="merge")], "design_flaws": []}) == []
+
+    v_ineff = solve._batch_validate({"I3": "inefficiency"})
+    assert any("inefficiency" in e for e in v_ineff({"solutions": [dict(base, problem_id="I3", type="delete")], "design_flaws": []}))
+
+
+def test_plan_apply_order_rewrites_first_and_skips_conflicts():
+    sols = [
+        {"problem_id": "U1", "type": "delete", "targets": [{"path": "a.py", "symbol": "f", "start": 1, "end": 10}]},
+        {"problem_id": "I1", "type": "rewrite", "targets": [{"path": "a.py", "symbol": "f", "start": 1, "end": 10}]},
+        {"problem_id": "U2", "type": "delete", "targets": [{"path": "b.py", "symbol": "h", "start": 1, "end": 5}]},
+    ]
+    plan = solve.plan_apply_order(sols)
+    assert [s["problem_id"] for s in plan] == ["I1", "U1", "U2"]
+    assert plan[1].get("_skip_reason") and "I1" in plan[1]["_skip_reason"]
+    assert not plan[2].get("_skip_reason")
+
+
+def test_signature_gate_and_refresh_targets():
+    before = {"a.py": "def f(x):\n    return x\n\n\ndef g(y):\n    return y\n"}
+    after = {"a.py": "def f(x, z=0):\n    return x + z\n\n\ndef g(y):\n    return y\n"}
+    targets = [{"path": "a.py", "symbol": "f", "start": 1, "end": 2}]
+    errs, warns = gates.check_signature_gate(before, after, targets)
+    assert not errs and warns and "接口签名变化" in warns[0]
+    errs2, _ = gates.check_signature_gate(before, after, [{"path": "a.py", "symbol": "g", "start": 5, "end": 6}])
+    assert any("未在方案中声明" in e for e in errs2)
+    refreshed = gates.refresh_targets(
+        {"a.py": before["a.py"]},
+        [{"path": "a.py", "symbol": "f", "start": 99, "end": 99}],
+    )
+    assert refreshed[0]["start"] == 1 and refreshed[0]["end"] == 2
+
+
+def test_target_changes_warns_on_unchanged_existing_target():
+    errs, warns = gates.check_target_changes(
+        {"a.py": "x = 1\n", "b.py": "y = 1\n"},
+        {"a.py": "x = 2\n", "b.py": "y = 1\n"},
+        [{"path": "a.py"}, {"path": "b.py"}],
+    )
+    assert errs == []
+    assert warns and "b.py" in warns[0]
+
+
+def test_review_context_includes_before_after_and_callers():
+    before = {"m.py": "def f():\n    return 1\n\n\ndef g():\n    return f()\n"}
+    after = {"m.py": "def f():\n    return 2\n\n\ndef g():\n    return f()\n"}
+    targets = [{"path": "m.py", "symbol": "f", "start": 1, "end": 2}]
+    ctx = review.build_context(before, after, targets)
+    assert "改前" in ctx and "改后" in ctx and "调用点" in ctx
+    assert "return 1" in ctx and "return 2" in ctx
+    deleted = {"m.py": "def g():\n    return 0\n"}
+    ctx2 = review.build_context(before, deleted, targets)
+    assert "已被删除" in ctx2
+    ctx3 = review.build_context({"dead.py": "x = 1\n"}, {"dead.py": None}, [{"path": "dead.py"}])
+    assert "dead.py" in ctx3 and "x = 1" in ctx3
+
+
+def test_review_overall_reports_reject(tmp_path):
+    reply = json.dumps({"verdict": "reject", "reason": "两处改动互相抵消", "suggested_fix": "保留其一"}, ensure_ascii=False)
+    client = _SeqClient([reply])
+    out = review.review_overall(
+        client,
+        [{"problem_id": "I1", "type": "rewrite", "change": "c", "targets": []}],
+        "diff --git a/a.py b/a.py\n", tmp_path,
+    )
+    assert out["verdict"] == "reject" and "互相抵消" in out["reason"]
+
+
+def test_propose_diff_includes_problem_and_callers():
+    client = _SeqClient(["```diff\ndiff --git a/m.py b/m.py\n```"])
+    sol = {"problem_id": "I1", "type": "rewrite", "targets": [{"path": "m.py", "start": 0, "end": 0}]}
+    rewrite.propose_diff(
+        client, {"m.py": "x = 1\n"}, sol,
+        problem={"where": "m.py:1", "what": "空耗"}, call_context="--- 调用点 m.py:9 ---",
+    )
+    user = client.calls[0]["user"]
+    assert "原始问题记录" in user and "调用点上下文" in user and "空耗" in user
+
+
+def test_collect_tests_lists_test_names_readonly(tmp_path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").write_text(
+        "def test_one():\n    pass\n\nclass TestX:\n    def test_two(self):\n        pass\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "m.py").write_text("def test_not_in_tests():\n    pass\n", encoding="utf-8")
+    names = prep.collect_tests(tmp_path)
+    assert names == ["tests/test_a.py::test_one", "tests/test_a.py::TestX.test_two"]
+
+
+def test_audit_claim_into_existing_function_counts_as_covered(tmp_path):
+    sources = {"a.py": "def dead():\n    return 1\n\n\ndef used():\n    return 2\n"}
+    chunks = [{
+        "id": "c1", "files": ["a.py"], "parts": [{"path": "a.py", "start": 1, "end": 5}],
+        "chars": len(sources["a.py"]), "neighbors": [],
+    }]
+    harness_map = {"functions": [{"id": "F1", "name": "used", "purpose": "p", "where": ["a.py:4-5"]}], "workflow": []}
+    chunk_reply = json.dumps({
+        "functions": [{
+            "id": "F1", "name": "used", "contract": "c", "call_path": "a.py:4",
+            "verdict": "active", "replaced_by": "none",
+            "code_blocks": [{"where": "a.py:4-5", "does": "d"}], "relations": [],
+        }],
+        "useless": [], "low_value": [],
+    }, ensure_ascii=False)
+    claim_into_f1 = json.dumps({
+        "functions": [{
+            "id": "F1", "contract": "c", "call_path": "a.py:4", "verdict": "active",
+            "replaced_by": "none", "code_blocks": [{"where": "a.py:1-2", "does": "死代码"}], "relations": [],
+        }]
+    }, ensure_ascii=False)
+    client = _RecClient([chunk_reply, claim_into_f1])
+    out = audit.build(client, harness_map, chunks, sources, tmp_path, entries=["a.py"])
+    assert out["uncovered_symbols"] == []
+    f1 = out["functions"][0]
+    assert any(cb["where"] == "a.py:1-2" for cb in f1["code_blocks"])
+
+
+def test_impl_build_skips_low_value_functions(tmp_path):
+    sources = {"a.py": "def wrap():\n    return 1\n"}
+    audit_data = {"functions": [{
+        "id": "F1", "name": "wrap", "purpose": "p", "contract": "c", "call_path": "a.py:1",
+        "where": ["a.py:1-2"], "status": "active", "low_value": True, "low_value_action": "rewrite",
+    }]}
+    client = _SeqClient([])
+    out = impl.build(client, audit_data, sources, tmp_path, harness_map={"workflow": []})
+    assert out["implementations"] == [] and out["inefficiencies"] == []
+    assert client.calls == []
+
+
+def test_brief_index_lists_tests_as_readonly_reference():
+    sources = {"m.py": "def f():\n    return 1\n"}
+    index = prep.build_index(sources, ["m.py"], tests=["tests/test_m.py::test_f"])
+    brief = prep.brief_index(index)
+    assert "tests/test_m.py::test_f" in brief and "只读参考" in brief
+
+
+def test_behavior_tests_run_and_regression(tmp_path):
+    root = tmp_path / "agent"
+    (root / "tests").mkdir(parents=True)
+    (root / "tests" / "test_ok.py").write_text(
+        "def test_one():\n    assert 1 + 1 == 2\n", encoding="utf-8"
+    )
+    base = verify.run_behavior_tests(root)
+    assert base["available"] and base["ok"] and base["failed_names"] == []
+    (root / "tests" / "test_bad.py").write_text(
+        "def test_bad():\n    assert 1 == 2\n", encoding="utf-8"
+    )
+    after = verify.run_behavior_tests(root)
+    assert after["available"] and not after["ok"]
+    assert any("test_bad" in n for n in after["failed_names"])
+    reg = verify.test_regression(base, after)
+    assert reg and "改动前通过" in reg[0]
+    assert verify.test_regression(after, after) == []
+
+
+def test_behavior_tests_unavailable_without_tests_dir(tmp_path):
+    res = verify.run_behavior_tests(tmp_path)
+    assert res["available"] is False and res["ok"] is True
+    assert verify.test_regression(res, res) == []

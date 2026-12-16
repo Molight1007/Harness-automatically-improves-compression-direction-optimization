@@ -15,8 +15,13 @@ from squeeze import llm
 from squeeze.v3util import REVIEW_METHOD, as_int, ask_valid, context_for, is_int_like
 
 _SOL_TYPES = {"delete", "rewrite", "merge", "tool_or_flow"}
+_TYPE_RULES = {
+    "useless_function": {"delete", "rewrite"},
+    "low_value": {"delete", "rewrite", "merge"},
+    "inefficiency": {"rewrite", "merge", "tool_or_flow"},
+}
 
-_SYSTEM = """你在为一个 Python 项目出修改方案。下面给出全部问题索引（只用于避免跨问题冲突）和本批要处理的问题（U*：已失效的功能；I*：空耗）及所在函数全文与调用点源码。
+_SYSTEM = """你在为一个 Python 项目出修改方案。下面给出全部问题索引（只用于避免跨问题冲突）和本批要处理的问题（U*：无用或低价值功能；I*：空耗或浪费）及所在函数全文与调用点源码。
 每个问题二选一：
 1. 能改：写进 solutions：
    - problem_id、type（delete | rewrite | merge | tool_or_flow）
@@ -29,6 +34,7 @@ _SYSTEM = """你在为一个 Python 项目出修改方案。下面给出全部�
 2. 确实无法在当前仓库内通过改代码解决：写进 design_flaws：problem_id、where、symptom、root_cause、consequence、evidence（file:line）、suggestion、why_not_auto（缺什么：外部接口/数据/设施）。
 规则：
 - 每条问题只能出现在 solutions 或 design_flaws 之一；能在当前仓库内改代码解决，就必须写 solutions。
+- type 须与问题类型对应：无用功能（useless_function）只能 delete|rewrite；低价值（low_value）只能 delete|rewrite|merge（按其 action 建议优先）；空耗或浪费（inefficiency）只能 rewrite|merge|tool_or_flow。
 - 删除仍被调用的代码时，把调用点一并列入 targets（先替换、后删除）。
 - 新实现取代旧实现时在原位替换，不并存两套等价实现。
 - 新工具放 tools/<name>.py，提供 tool_info()（返回含 name/description/input_schema 的 dict）和 tool_function(...)；tools/__init__.py 自动发现模块，不要改注册表；不引入新依赖。
@@ -64,6 +70,19 @@ def _problems(audit_data: dict, findings: dict) -> list[dict]:
             "contract": u.get("contract", ""),
             "verdict": u.get("verdict", ""),
             "replaced_by": u.get("replaced_by", ""),
+            "evidence": u.get("evidence", ""),
+        })
+    for u in audit_data.get("low_value", []):
+        out.append({
+            "problem_id": u["id"],
+            "source": "S1",
+            "kind": "low_value",
+            "name": u.get("name", ""),
+            "where": u.get("where", ""),
+            "contract": u.get("contract", ""),
+            "verdict": "low_value",
+            "why_low_value": u.get("why_low_value", ""),
+            "action": u.get("action", ""),
             "evidence": u.get("evidence", ""),
         })
     for it in findings.get("inefficiencies", []):
@@ -126,7 +145,10 @@ def _normalize_flaw(f: dict) -> dict:
     }
 
 
-def _batch_validate(allowed: set[str], convert_flaws: bool = False):
+def _batch_validate(allowed, convert_flaws: bool = False):
+    kinds = allowed if isinstance(allowed, dict) else {}
+    allowed_ids = set(allowed)
+
     def validate(data: dict) -> list[str]:
         errs: list[str] = []
         if not isinstance(data, dict):
@@ -145,13 +167,19 @@ def _batch_validate(allowed: set[str], convert_flaws: bool = False):
                 errs.append(f"solutions[{i}] 不是对象")
                 continue
             pid = str(s.get("problem_id") or "").strip()
-            if pid not in allowed:
+            if pid not in allowed_ids:
                 errs.append(f"solutions[{i}].problem_id 不在本批问题中: {pid}")
             if pid in seen:
                 errs.append(f"问题重复处理: {pid}")
             seen.add(pid)
-            if str(s.get("type") or "").strip().lower() not in _SOL_TYPES:
+            sol_type = str(s.get("type") or "").strip().lower()
+            if sol_type not in _SOL_TYPES:
                 errs.append(f"solutions[{i}].type 必须是 {'|'.join(sorted(_SOL_TYPES))}")
+            elif kinds.get(pid) in _TYPE_RULES and sol_type not in _TYPE_RULES[kinds[pid]]:
+                errs.append(
+                    f"solutions[{i}]: {kinds[pid]} 只能使用 "
+                    f"{'|'.join(sorted(_TYPE_RULES[kinds[pid]]))}，收到 {sol_type}"
+                )
             targets = s.get("targets")
             if not isinstance(targets, list) or not targets:
                 errs.append(f"solutions[{i}] 缺 targets 数组")
@@ -171,7 +199,7 @@ def _batch_validate(allowed: set[str], convert_flaws: bool = False):
                 errs.append(f"design_flaws[{i}] 不是对象")
                 continue
             pid = str(f.get("problem_id") or "").strip()
-            if pid not in allowed:
+            if pid not in allowed_ids:
                 errs.append(f"design_flaws[{i}].problem_id 不在本批问题中: {pid}")
             if pid in seen:
                 errs.append(f"问题重复处理: {pid}")
@@ -191,7 +219,7 @@ def _ask_batch(
     client, problems, sources, raw_dir, tag, hints="", missing_only=False, all_brief="",
     convert_flaws: bool = False,
 ) -> tuple[list, list]:
-    allowed = {p["problem_id"] for p in problems}
+    allowed = {p["problem_id"]: str(p.get("kind") or "") for p in problems}
     snippets = []
     for p in problems:
         where = p.get("where", "")
@@ -309,6 +337,55 @@ def build(
         "solutions": sorted(solutions.values(), key=lambda s: order.get(s["problem_id"], 10**6)),
         "design_flaws": sorted(flaws.values(), key=lambda f: order.get(f["problem_id"], 10**6)),
     }
+
+
+_PHASE = {"rewrite": 0, "merge": 0, "tool_or_flow": 0, "delete": 1}
+
+
+def targets_overlap(a: dict, b: dict) -> bool:
+    """True when two targets touch the same file-level or same-function region."""
+    if a.get("path") != b.get("path"):
+        return False
+    if a.get("new") or b.get("new"):
+        return True
+    sa, sb = str(a.get("symbol") or "").strip(), str(b.get("symbol") or "").strip()
+    if sa and sb and sa != sb:
+        return False
+    try:
+        a1, a2 = int(a.get("start") or 0), int(a.get("end") or 0)
+        b1, b2 = int(b.get("start") or 0), int(b.get("end") or 0)
+    except (TypeError, ValueError):
+        return True
+    if (not a1 and not a2) or (not b1 and not b2):
+        return True
+    a1 = a1 or a2
+    b1 = b1 or b2
+    return a1 <= max(b1, b2) and b1 <= max(a1, a2)
+
+
+def plan_apply_order(solutions: list[dict]) -> list[dict]:
+    """Rewrite/merge/flow first, delete last; a solution overlapping an earlier target is skipped."""
+    indexed = list(enumerate(solutions))
+    ordered = sorted(indexed, key=lambda x: (_PHASE.get(str(x[1].get("type") or "").lower(), 0), x[0]))
+    accepted: list[dict] = []
+    out: list[dict] = []
+    for _, sol in ordered:
+        item = dict(sol)
+        conflict = ""
+        for prev in accepted:
+            if any(
+                targets_overlap(ta, tb)
+                for ta in (prev.get("targets") or [])
+                for tb in (item.get("targets") or [])
+            ):
+                conflict = str(prev.get("problem_id") or "")
+                break
+        if conflict:
+            item["_skip_reason"] = f"方案冲突：目标与 {conflict} 重叠"
+        else:
+            accepted.append(item)
+        out.append(item)
+    return out
 
 
 def solutions_markdown(data: dict) -> str:

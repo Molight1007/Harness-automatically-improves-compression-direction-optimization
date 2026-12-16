@@ -88,8 +88,33 @@ def _symbols(text: str) -> list[dict]:
     return out
 
 
-def build_index(sources: dict[str, str], entries: list[str]) -> dict:
-    """Global index: files, symbols, K, imports, unreachable files, dynamic dirs."""
+def collect_tests(root: Path, limit: int = 400) -> list[str]:
+    """Read-only names of test functions under tests/ dirs; never treated as editable code."""
+    out: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        if not (rel.startswith("tests/") or "/tests/" in rel):
+            continue
+        if "__pycache__" in path.parts or path.name.startswith("."):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (SyntaxError, UnicodeDecodeError):
+            continue
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                out.append(f"{rel}::{node.name}")
+            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                for sub in node.body:
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name.startswith("test_"):
+                        out.append(f"{rel}::{node.name}.{sub.name}")
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def build_index(sources: dict[str, str], entries: list[str], tests: list[str] | None = None) -> dict:
+    """Global index: files, symbols, K, imports, unreachable files, dynamic dirs, test names."""
     g = depgraph.build(sources)
     files: dict[str, dict] = {}
     for path, text in sources.items():
@@ -111,6 +136,7 @@ def build_index(sources: dict[str, str], entries: list[str]) -> dict:
         "files": files,
         "orphan_files": sorted(p for p in sources if p not in reachable),
         "dynamic_dirs": sorted(g.dynamic_dirs),
+        "tests": list(tests or []),
     }
 
 
@@ -124,11 +150,21 @@ def brief_index(index: dict) -> str:
             f"- {path} ({info['lines']} lines, K={info['k_lines_nb']}) symbols: {syms or '-'}; imports: {imp or '-'}"
         )
     orphan = ", ".join(index.get("orphan_files", [])) or "-"
-    return (
+    text = (
         "Global index (file, symbols@start-line, imports):\n"
         + "\n".join(rows)
         + f"\nUnreachable-from-entry files (still included as code): {orphan}"
     )
+    tests = index.get("tests") or []
+    if tests:
+        shown = tests[:200]
+        tail = f"\n（共 {len(tests)} 个，仅列前 {len(shown)} 个）" if len(tests) > len(shown) else ""
+        text += (
+            "\n\n测试函数清单（只读参考：不要修改测试；仅用于判断哪些行为被测试固定）：\n"
+            + "\n".join(f"- {t}" for t in shown)
+            + tail
+        )
+    return text
 
 
 def _split_file_parts(path: str, text: str, max_chars: int) -> list[dict]:

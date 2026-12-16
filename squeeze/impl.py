@@ -1,10 +1,10 @@
-"""S2 LLM step: check each active function's implementation against its contract, find waste.
+"""S2 LLM step: per active function + one workflow pass, verify contract and find waste.
 
-Per function: describe the logic, verify the contract (what is really done, whether the
-output is used), list model calls and input sizes; report work that does not change the
-outcome. Oversized files are split on line boundaries. Every active function must produce
-an implementation note (one follow-up ask; still missing is recorded as uncovered).
-Anchors: squeeze-v3-design.md §3.3.
+Per function: describe the logic, verify the contract, list model calls and input sizes,
+and report waste/duplicate/costly execution (with caller snippets). After all functions,
+one cross-function pass walks the S0 workflow and reports inter-step waste. Oversized files
+are split on line boundaries. Every active function must produce an implementation note
+(one follow-up ask; still missing is recorded as uncovered). Anchors: squeeze-v3-design.md §3.3.
 """
 
 from __future__ import annotations
@@ -15,9 +15,9 @@ from pathlib import Path
 
 from squeeze import graph as depgraph
 from squeeze import llm, prep
-from squeeze.v3util import REVIEW_METHOD, StageError, ask_valid, file_of, num_lines
+from squeeze.v3util import REVIEW_METHOD, StageError, ask_valid, callsite_context, file_of, num_lines, parse_loc
 
-_SYSTEM = """你在检查一个 Python 项目的某个功能：它是否真正履行了职责，实现里有没有不改变结果的工作。输入包含功能卡、文件规模清单（程序统计的字符数）与该功能相关的源码。
+_SYSTEM = """你在检查一个 Python 项目的某个功能：它是否真正履行了职责，实现里有没有不改变结果的执行，或重复、代价过高的执行。输入包含功能卡、文件规模清单（程序统计的字符数）、该功能相关的源码与调用点摘录。
 输出两部分：
 1. implementations（本功能至少一条，function_id 填本功能 id）
    - logic：从入口到出口按执行顺序讲清代码逻辑。
@@ -25,14 +25,30 @@ _SYSTEM = """你在检查一个 Python 项目的某个功能：它是否真正�
    - llm_calls：每次调用模型的位置与用途，每项 {where, when, what, input}（input 为此次发送的文本来源）；没有就空数组。
    - prompt_notes：源码里 prompts/ 下文本的用途、规模与重复情况。
    - tool_notes：tools/ 下模块对外暴露的接口定义规模与用途。
-2. inefficiencies（空耗；没有就空数组）
-   判定标准：执行了但不改变结果——产出不影响最终结果或状态，或同样的工作重复执行且结果相同。
-   每项：where（path:行）、what（执行了什么）、why（为什么说它不改变结果）、better（怎么改且行为不变）、gain（每次运行大约省多少调用/token/时间，估不出写 unknown）。
-   每条都要能落到给定源码；仅靠减少对外返回信息才能解决的问题不要报告。
+2. inefficiencies（空耗与浪费；没有就空数组）
+   只收这三类，且必须在给定源码里有位置：
+   - waste：执行了但不改变结果——产出不影响最终结果或状态。
+   - duplicate：同一工作重复执行且结果相同（同一数据重复读取/构建/发送，可合并的多次相同调用）。
+   - costly：代价明显偏高而收益很小——例如构造或发送远超需要的大段输入随后丢弃或截断、循环内重复整段计算、为简单信息反复做完整转换。
+   每项：kind（waste|duplicate|costly）、where（path:行）、what（执行了什么）、why（为什么说它不改变结果或浪费在哪）、better（怎么改且对外行为不变）、gain（每次运行大约省多少调用/token/时间，估不出写 unknown）。
+   每条都要能落到给定源码；仅靠减少对外返回信息、跳过必要步骤或改变判定才能解决的问题不要报告。
 只输出 JSON：
 {"implementations":[{"function_id":"F1","logic":"...","contract_check":"...","llm_calls":[{"where":"path:12","when":"...","what":"...","input":"..."}],"prompt_notes":"...","tool_notes":"..."}],
- "inefficiencies":[{"where":"path:120","what":"...","why":"...","better":"...","gain":"unknown"}]}
+ "inefficiencies":[{"kind":"waste","where":"path:120","what":"...","why":"...","better":"...","gain":"unknown"}]}
 """ + "\n" + REVIEW_METHOD
+
+_WORKFLOW_SYSTEM = """你在检查一个 Python 项目一次完整运行的工作流：下面给出执行步骤（按顺序）、每一步涉及的功能与代码位置、各功能的职责与实现摘要，以及已经单独报告过的问题。
+请沿着步骤之间的数据流核对，重点找跨函数的浪费，不重复已报告的问题：
+- 上游产出被下游截断、丢弃或重复构造；
+- 同一信息在多个步骤重复读取、计算或多次发送；
+- 循环、重试或回退里重复执行相同操作；
+- 为大段内容做低收益的转换或多次复制。
+只报告能在给定源码定位、且改动后不减少对外可见信息、不改变计算与判定结果的问题；没有就空数组。
+每条：kind（waste|duplicate|costly）、where（path:行）、what、why、better、gain（估不出写 unknown）、functions（相关功能 id）。
+只输出 JSON：
+{"workflow_inefficiencies":[{"kind":"duplicate","where":"path:120","what":"...","why":"...","better":"...","gain":"unknown","functions":["F1","F2"]}]}"""
+
+_KINDS = {"waste", "duplicate", "costly"}
 
 
 def _validate(data: dict) -> list[str]:
@@ -64,6 +80,30 @@ def _validate(data: dict) -> list[str]:
             for key in ("where", "what", "why", "better"):
                 if not str(it.get(key) or "").strip():
                     errs.append(f"inefficiencies[{i}] 缺 {key}")
+            if str(it.get("kind") or "").strip().lower() not in _KINDS:
+                errs.append(f"inefficiencies[{i}].kind 必须是 waste|duplicate|costly")
+    return errs
+
+
+def _validate_workflow(data: dict, sources: dict[str, str]) -> list[str]:
+    errs: list[str] = []
+    if not isinstance(data, dict):
+        return ["顶层不是 JSON 对象"]
+    items = data.get("workflow_inefficiencies")
+    if not isinstance(items, list):
+        return ["workflow_inefficiencies 必须是数组"]
+    for i, it in enumerate(items):
+        if not isinstance(it, dict):
+            errs.append(f"workflow_inefficiencies[{i}] 不是对象")
+            continue
+        for key in ("where", "what", "why", "better"):
+            if not str(it.get(key) or "").strip():
+                errs.append(f"workflow_inefficiencies[{i}] 缺 {key}")
+        if str(it.get("kind") or "").strip().lower() not in _KINDS:
+            errs.append(f"workflow_inefficiencies[{i}].kind 必须是 waste|duplicate|costly")
+        p, _, _ = parse_loc(str(it.get("where") or ""))
+        if p and p not in sources:
+            errs.append(f"workflow_inefficiencies[{i}].where 指向不存在的文件: {it.get('where')}")
     return errs
 
 
@@ -111,7 +151,7 @@ def consolidate(
     """Group findings by pattern via the model; program keeps one representative per group (<= max_keep)."""
     compact = [
         {k: it.get(k) for k in (
-            "id", "function_id", "where", "what", "why", "better", "gain",
+            "id", "function_id", "kind", "where", "what", "why", "better", "gain",
         )}
         for it in findings
     ]
@@ -278,6 +318,7 @@ def _ask_function(
     raw_dir: Path,
     tag: str,
     extra: str = "",
+    call_ctx: str = "",
 ):
     user = (
         "功能卡（JSON）：\n"
@@ -288,10 +329,75 @@ def _ask_function(
         + ("\n\n" + _render_blocks(blocks, sources) if blocks else "")
         + extra
     )
+    if call_ctx:
+        user += "\n\n【调用点上下文（调用本功能的位置）】\n" + call_ctx
     return ask_valid(
         client, _SYSTEM, user, tag=tag, raw_dir=raw_dir, stage="s2",
         validate=_validate, max_tokens=8000,
     )
+
+
+def workflow_review(
+    client: llm.Client,
+    workflow: list[dict],
+    audit_data: dict,
+    implementations: list[dict],
+    existing: list[dict],
+    sources: dict[str, str],
+    raw_dir: Path,
+    max_chars: int = 26000,
+) -> list[dict]:
+    """One cross-function pass over the S0 workflow: trace data between steps and report waste."""
+    steps = [
+        {k: s.get(k) for k in ("step", "when", "what", "where", "functions")}
+        for s in workflow
+    ]
+    cards = [
+        {"id": f.get("id"), "name": f.get("name"), "contract": f.get("contract"), "where": f.get("where", [])}
+        for f in audit_data.get("functions", [])
+        if f.get("status") == "active"
+    ]
+    briefs = [
+        {
+            "function_id": it.get("function_id"),
+            "logic": str(it.get("logic") or "")[:500],
+            "contract_check": str(it.get("contract_check") or "")[:200],
+            "llm_calls": (it.get("llm_calls") or [])[:4],
+        }
+        for it in implementations
+    ]
+    reported = [
+        {"where": it.get("where"), "what": str(it.get("what") or "")[:120]} for it in existing[:60]
+    ]
+    payload = json.dumps(
+        {"workflow": steps, "functions": cards, "implementations": briefs, "reported": reported},
+        ensure_ascii=False, indent=1,
+    )
+    if len(payload) > max_chars:
+        payload = payload[:max_chars] + "\n...（上下文过长，已截断）"
+    data = ask_valid(
+        client, _WORKFLOW_SYSTEM,
+        "项目一次完整运行的工作流与实现摘要（JSON）：\n" + payload
+        + "\n\n请找出跨步骤、跨功能的浪费，输出 JSON。",
+        tag="workflow", raw_dir=raw_dir, stage="s2",
+        validate=lambda d: _validate_workflow(d, sources), max_tokens=8000,
+    )
+    out: list[dict] = []
+    for it in data.get("workflow_inefficiencies", []):
+        if not isinstance(it, dict):
+            continue
+        fids = [str(x) for x in (it.get("functions") or []) if str(x).strip()]
+        out.append({
+            "kind": str(it.get("kind") or "waste").strip().lower(),
+            "function_id": ",".join(fids) or "workflow",
+            "where": str(it.get("where") or "").strip(),
+            "what": str(it.get("what") or "").strip(),
+            "why": str(it.get("why") or "").strip(),
+            "better": str(it.get("better") or "").strip(),
+            "gain": str(it.get("gain") or "unknown").strip(),
+            "source": "workflow",
+        })
+    return out
 
 
 def build(
@@ -301,11 +407,12 @@ def build(
     raw_dir: Path,
     max_chars: int = 40000,
     max_findings: int = 20,
+    harness_map: dict | None = None,
 ) -> dict:
-    """Analyze all active functions; returns implementations + normalized inefficiencies (I1..Im)."""
+    """Analyze active functions + the S0 workflow; returns implementations and I1..Im findings."""
     functions = [
         f for f in audit_data.get("functions", [])
-        if f.get("status") == "active"
+        if f.get("status") == "active" and not f.get("low_value")
     ]
     uncovered_functions: list[str] = list(audit_data.get("uncovered_functions", []))
     uncovered_files: set[str] = set(audit_data.get("uncovered_files", []))
@@ -327,8 +434,9 @@ def build(
         if got:
             seen.add(fid)
         for it in data.get("inefficiencies", []):
-            item = {k: it.get(k) for k in ("where", "what", "why", "better", "gain")}
+            item = {k: it.get(k) for k in ("kind", "where", "what", "why", "better", "gain")}
             item["function_id"] = fid
+            item["kind"] = str(item.get("kind") or "waste").strip().lower()
             item["what"] = str(item.get("what") or "").strip()
             item["why"] = str(item.get("why") or "").strip()
             item["better"] = str(item.get("better") or "").strip()
@@ -357,12 +465,19 @@ def build(
             "contract": fn.get("contract", ""), "call_path": fn.get("call_path", ""),
             "where": fn.get("where", []),
         }
+        locs = [str(w) for w in (fn.get("where") or [])]
+        locs += [
+            str(cb.get("where")) for cb in (fn.get("code_blocks") or [])
+            if isinstance(cb, dict) and cb.get("where")
+        ]
+        call_ctx = callsite_context(sources, locs, max_chars=3500, max_sites=4)
         seen: set[str] = set()
         for pi, group in enumerate(groups, 1):
             data = _ask_function(
                 client, fid, card, manifest, group, sources, raw_dir,
                 tag=f"{fid}-p{pi}",
                 extra=f"（第 {pi}/{len(groups)} 部分）" if len(groups) > 1 else "",
+                call_ctx=call_ctx,
             )
             add_reply(data, fid, seen)
         if fid not in seen:
@@ -374,15 +489,31 @@ def build(
                     "\n\n上一次没有返回该功能的 implementations 条目。"
                     "本次必须返回至少一条 implementations（function_id 填本功能 id，logic 与 contract_check 必填）。"
                 ),
+                call_ctx=call_ctx,
             )
             add_reply(data, fid, seen)
         if fid not in seen:
             uncovered_functions.append(fid)
             uncovered_files.update(files)
 
+    workflow = list((harness_map or {}).get("workflow") or [])
+    if workflow:
+        try:
+            ineffs.extend(workflow_review(
+                client, workflow, audit_data, implementations, ineffs, sources, raw_dir
+            ))
+        except StageError:
+            pass
+
+    reported_pairs = {
+        (it.get("where"), it.get("what"))
+        for it in ineffs if it.get("source") != "workflow"
+    }
     seen_keys: set[tuple[str, str, str]] = set()
     normalized: list[dict] = []
     for it in ineffs:
+        if it.get("source") == "workflow" and (it.get("where"), it.get("what")) in reported_pairs:
+            continue
         key = (it["function_id"], it["where"], it["what"])
         if key in seen_keys:
             continue
@@ -442,11 +573,14 @@ def markdown(data: dict) -> str:
         lines.append("## 未覆盖功能（禁止作为修改目标）")
         lines.append(", ".join(data["uncovered_functions"]))
         lines.append("")
-    lines.append("## 空耗（待 S3 给方案）")
+    lines.append("## 空耗与浪费（待 S3 给方案）")
     if not data.get("inefficiencies"):
         lines.append("（无）")
     for it in data.get("inefficiencies", []):
-        lines.append(f"- **{it['id']}** `{it.get('where', '')}`（功能 {it.get('function_id', '')}）")
+        lines.append(
+            f"- **{it['id']}** [{it.get('kind', '')}] `{it.get('where', '')}`"
+            f"（功能 {it.get('function_id', '')}）"
+        )
         lines.append(f"  - 执行了什么：{it.get('what', '')}")
         lines.append(f"  - 为什么不改变结果：{it.get('why', '')}")
         lines.append(f"  - 更好的方案：{it.get('better', '')}")

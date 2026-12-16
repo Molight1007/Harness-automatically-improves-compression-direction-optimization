@@ -16,7 +16,7 @@ from squeeze import llm
 REVIEW_METHOD = """【审查方法】对每段代码按同一顺序判断：
 1. 职责：它解决什么问题，在什么时机被调用，输入什么、产出什么、由谁使用结果。
 2. 实现：从程序入口沿调用路径确认它是否真的被执行、结果是否被使用（给出 file:line；动态入口、注册表、字符串调用同样算）。
-3. 结论四选一：active 在用，且按职责工作；superseded 同一职责已有另一实现完整接管，旧路径不再被调用；unwired 代码存在，但从程序入口不可达或结果无人使用；waste 执行了，但不改变结果。
+3. 结论：active 在用，且按职责工作；superseded 同一职责已有另一实现完整接管，旧路径不再被调用；unwired 代码存在，但从程序入口不可达或结果无人使用；waste 执行了，但不改变结果。此外，在用但意义不大的功能（职责重复、仅做简单转发或格式转换、只为遗留路径服务）记为 low_value，须单独列出并附证据与删或改的建议。
 约束：改动必须保持程序对外可见的行为——函数返回值、写出的文件内容、生成的文本、发起的调用——不得减少调用方得到的信息，也不得改变计算与判定的结果；优化只允许来自去掉不改变结果的执行、修复缺陷和等价简化。"""
 
 
@@ -223,3 +223,64 @@ def context_for(sources: dict[str, str], loc: str, radius: int = 60, max_chars: 
     if len(out) > max_chars:
         return snippet(sources, loc, min(radius, 45))
     return out
+
+
+def callsite_context(
+    sources: dict[str, str], locs: list[str], max_chars: int = 3000, max_sites: int = 4
+) -> str:
+    """Short caller snippets for the symbols enclosing `locs` (tests skipped, budgeted)."""
+    symbols: list[str] = []
+    spans: list[tuple[str, int, int]] = []
+    for loc in locs:
+        path, a, _ = parse_loc(loc)
+        text = sources.get(path)
+        if not text or a <= 0:
+            continue
+        span = _enclosing_span(text, a)
+        if span:
+            name = span[2]
+            if name.startswith("__") and name.endswith("__"):
+                continue
+            if name not in symbols:
+                symbols.append(name)
+                spans.append((path, span[0], span[1]))
+    if not symbols:
+        return ""
+    sites: list[tuple[str, int, str]] = []
+    for p2, t2 in sorted(sources.items()):
+        if p2.startswith("tests/") or "/tests/" in p2:
+            continue
+        lines = t2.splitlines()
+        for i, ln in enumerate(lines, 1):
+            s = ln.strip()
+            if s.startswith(("def ", "async def ", "class ", "#")):
+                continue
+            hit = next((sym for sym in symbols if re.search(rf"\b{re.escape(sym)}\s*\(", ln)), None)
+            if hit is None:
+                continue
+            if any(p2 == sp[0] and sp[1] <= i <= sp[2] for sp in spans):
+                continue
+            sites.append((p2, i, hit))
+            if len(sites) >= max_sites:
+                break
+        if len(sites) >= max_sites:
+            break
+    parts: list[str] = []
+    used = 0
+    seen: set[tuple[str, int]] = set()
+    for p2, i, sym in sites:
+        if (p2, i) in seen:
+            continue
+        seen.add((p2, i))
+        l2 = sources[p2].splitlines()
+        lo = max(1, i - 3)
+        hi = min(len(l2), i + 3)
+        block = (
+            f"--- 调用点 {p2}:{i}（调用 {sym}）---\n"
+            + num_lines("\n".join(l2[lo - 1 : hi]), lo)
+        )
+        if used + len(block) > max_chars:
+            break
+        parts.append(block)
+        used += len(block)
+    return "\n".join(parts)

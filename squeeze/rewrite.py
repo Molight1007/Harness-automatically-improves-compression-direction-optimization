@@ -18,6 +18,7 @@ _DIFF_SYSTEM = """你是代码修改执行者。给你一条已审核通过的�
 输出一个能 `git apply` 的 unified diff。
 硬规则：
 - 只能修改或新建方案 targets 列出的文件；绝不碰其它文件，不加新依赖。
+- 只做方案描述的这一处改动；方案没有要求的新增逻辑（额外防御、重试、日志、辅助函数）不要加。
 - 把 diff 放在一个 ```diff 代码块里；每个文件一段 `diff --git a/<path> b/<path>`：
   已有文件带 `--- a/<path>`、`+++ b/<path>`；
   新文件带 `new file mode 100644`、`--- /dev/null`、`+++ b/<path>`，hunk 从 `@@ -0,0 +1,N @@` 起（N 为新文件行数）。
@@ -25,6 +26,7 @@ _DIFF_SYSTEM = """你是代码修改执行者。给你一条已审核通过的�
 - 若新建 tools/<name>.py：必须包含顶层函数 `tool_info()`（返回含 name/description/input_schema 的 dict）与
   `tool_function(...)`；tools/__init__.py 用 glob 自动发现工具，不要改注册表。
 - 若方案要删除仍被调用的函数，必须同时更新调用点（先替换、后删除）。
+- 若“原始问题记录”或“调用点上下文”指出调用方需要同步修改，请在同一个 diff 内一并改齐 targets 里的调用点。
 只输出一个 ```diff 代码块。"""
 
 
@@ -70,8 +72,15 @@ def apply(root: Path, diff_text: str) -> tuple[bool, str]:
     return True, "applied"
 
 
-def propose_diff(client: llm.Client, sources: dict[str, str], solution: dict, feedback: str = "") -> str:
-    """Ask for one unified diff implementing an approved solution; feedback (after a failed attempt) is appended."""
+def propose_diff(
+    client: llm.Client,
+    sources: dict[str, str],
+    solution: dict,
+    feedback: str = "",
+    problem: dict | None = None,
+    call_context: str = "",
+) -> str:
+    """Ask for one unified diff implementing an approved solution; feedback is appended after a failed attempt."""
     targets = solution.get("targets") or []
     blocks: list[str] = []
     for t in targets:
@@ -92,6 +101,13 @@ def propose_diff(client: llm.Client, sources: dict[str, str], solution: dict, fe
         "已批准的修改方案（JSON）：\n"
         + json.dumps(solution, ensure_ascii=False, indent=2)
         + "\n\n"
+        + (
+            "原始问题记录（方案要解决的证据，供核对）：\n"
+            + json.dumps(problem, ensure_ascii=False, indent=1)
+            + "\n\n"
+            if problem else ""
+        )
+        + (("调用点上下文：\n" + call_context + "\n\n") if call_context else "")
         + "\n\n".join(blocks)
         + "\n\n请输出一个 ```diff 代码块，只改 targets 列出的文件。"
     )
