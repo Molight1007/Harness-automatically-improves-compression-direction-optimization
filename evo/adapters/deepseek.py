@@ -48,7 +48,7 @@ class ModelProfile:
 
 
 DEEPSEEK_FLASH = ModelProfile(
-    name="deepseek-v4-flash",
-    base_url="https://api.deepseek.com/v1",
+    name="deepseek-v4.1-flash-1214",
+    base_url="https://ai.ctaigw.cn/v1",
     api_key_env="DEEPSEEK_API_KEY",
 )

@@ -6,8 +6,8 @@ from evo.adapters.deepseek import DEEPSEEK_FLASH, ModelError, ModelProfile
 
 
 def test_flash_profile_targets_deepseek():
-    assert DEEPSEEK_FLASH.name == "deepseek-v4-flash"
-    assert DEEPSEEK_FLASH.base_url == "https://api.deepseek.com/v1"
+    assert DEEPSEEK_FLASH.name == "deepseek-v4.1-flash-1214"
+    assert DEEPSEEK_FLASH.base_url == "https://ai.ctaigw.cn/v1"
     assert DEEPSEEK_FLASH.api_key_env == "DEEPSEEK_API_KEY"
 
 

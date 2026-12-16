@@ -1271,7 +1271,7 @@ def test_harbor_run_dry_run_prints_the_command(tmp_path, capsys):
     payload = output_json(capsys)
     assert payload["argv"][1:3] == ["-m", "harbor.cli.main"]
     assert "terminus2:AgentHarness" in payload["argv"]
-    assert "deepseek-v4-flash" in payload["argv"]
+    assert "deepseek-v4.1-flash-1214" in payload["argv"]
     assert payload["argv"][payload["argv"].index("-n") + 1] == "2"
     assert payload["env"]["PYTHONUTF8"] == "1"
 

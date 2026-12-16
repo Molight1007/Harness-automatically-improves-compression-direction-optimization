@@ -15,8 +15,8 @@ CAND_DIR="${2:?usage: swe_ood_eval.sh <H0_harness_dir> <candidate_harness_dir> [
 N_CONCURRENT="${3:-8}"
 
 DATASET="${SWE_DATASET:-swe-bench/swe-bench-verified}"
-MODEL="${MODEL:-deepseek-v4-flash}"
-BASE_URL="${DEEPSEEK_BASE_URL:-https://api.deepseek.com/v1}"
+MODEL="${MODEL:-deepseek-v4.1-flash-1214}"
+BASE_URL="${DEEPSEEK_BASE_URL:-https://ai.ctaigw.cn/v1}"
 API_KEY_ENV="${API_KEY_ENV:-DEEPSEEK_API_KEY}"
 HARBOR_CONFIG="${HARBOR_CONFIG:-/opt/evo/.tmp/fast_tmux_linux.yaml}"
 JOBS_DIR="$PROJECT_ROOT/runs/ood/jobs"

@@ -62,7 +62,7 @@ def test_complete_returns_message_content_and_sends_the_model():
     body = json.loads(request.data.decode("utf-8"))
     assert body["model"] == DEEPSEEK_FLASH.name
     assert body["messages"] == [{"role": "user", "content": "hello"}]
-    assert request.full_url == "https://api.deepseek.com/v1/chat/completions"
+    assert request.full_url == "https://ai.ctaigw.cn/v1/chat/completions"
     assert request.get_header("Authorization") == "Bearer secret-value"
     assert opener.timeouts == [30.0]
 

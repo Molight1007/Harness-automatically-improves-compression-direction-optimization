@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 from evo.adapters.deepseek import ModelProfile
 
 
-DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
+DEFAULT_BASE_URL = "https://ai.ctaigw.cn/v1"
 
 
 class LLMError(RuntimeError):

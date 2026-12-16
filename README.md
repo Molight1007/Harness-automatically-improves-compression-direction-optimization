@@ -9,6 +9,8 @@
 - 数据集是别人的：SWE-bench Verified 子集 + Polyglot 多语言小题。
 - 我们只做外层：压缩判据、实验流程、归因算法。
 
+当前主线代码是 `squeeze/`（压缩方向，2026-12-16）；`evo/` 与 `evo_mcp/` 是前一阶段的实验工具，仍在仓库并带测试。
+
 ## 三个指标（非补偿，缺一不可）
 
 | 指标 | 口径 | 要求 |
@@ -23,9 +25,10 @@
 
 | 路径 | 内容 |
 |---|---|
-| `evo/` | 核心库：判据（gate）、度量（kmetrics）、消融、简化、归因、演化编排 |
-| `evo_mcp/` | MCP server（只读工具 + 受控写工具） |
-| `tests/` | 970 个用例（pytest） |
+| `squeeze/` | 当前主线：压缩/简化方向（S0–S4 流程 + 低门禁 + 程序侧 diff 规范化），仅依赖标准库与 `openai` |
+| `evo/` | 前一阶段核心库：判据（gate）、度量（kmetrics）、消融、简化、归因、演化编排 |
+| `evo_mcp/` | MCP server（6 只读 + 2 受控写工具） |
+| `tests/` | 68 个测试文件（pytest；`test_squeeze_tool.py` 含 14 个 squeeze 用例） |
 | `specs/` | 任务集清单与基准规格 |
 | `vendor/terminus2/` | 官方 Terminus-2 源码，只读参照，不修改 |
 | `configs/` | 外部 MCP server 示例配置 |
@@ -42,6 +45,7 @@ python -m venv .venv
 .venv/Scripts/python.exe -m pip install -e ".[dev]"
 .venv/Scripts/python.exe -m pytest
 .venv/Scripts/python.exe -m evo --help
+.venv/Scripts/python.exe -m squeeze --help
 # Linux/macOS 换成 .venv/bin/python
 ```
 

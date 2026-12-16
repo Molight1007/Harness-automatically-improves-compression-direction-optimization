@@ -1,0 +1,32 @@
+# 探测题集 B：django 第 31-60 道（排除锚点 30 道），规则预注册于 2026-12-05
+# 用途：只判断难度分布，通过率 <85% 才并入主集
+django__django-11532
+django__django-11551
+django__django-11555
+django__django-11603
+django__django-11728
+django__django-11734
+django__django-11740
+django__django-11749
+django__django-11790
+django__django-11815
+django__django-11820
+django__django-11848
+django__django-11880
+django__django-11885
+django__django-11951
+django__django-11964
+django__django-11999
+django__django-12039
+django__django-12050
+django__django-12125
+django__django-12143
+django__django-12155
+django__django-12193
+django__django-12209
+django__django-12262
+django__django-12273
+django__django-12276
+django__django-12304
+django__django-12308
+django__django-12325
