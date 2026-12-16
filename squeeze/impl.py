@@ -49,6 +49,21 @@ _WORKFLOW_SYSTEM = """你在检查一个 Python 项目一次完整运行的工�
 {"workflow_inefficiencies":[{"kind":"duplicate","where":"path:120","what":"...","why":"...","better":"...","gain":"unknown","functions":["F1","F2"]}]}"""
 
 _KINDS = {"waste", "duplicate", "costly"}
+_KIND_ALIASES = {
+    "waste": "waste", "空耗": "waste", "无用": "waste",
+    "duplicate": "duplicate", "重复": "duplicate",
+    "costly": "costly", "高成本": "costly", "低效": "costly",
+}
+
+
+def _norm_kind(value) -> str:
+    s = str(value or "").strip().lower()
+    if s in _KIND_ALIASES:
+        return _KIND_ALIASES[s]
+    for key, val in _KIND_ALIASES.items():
+        if key in s:
+            return val
+    return "waste"
 
 
 def _validate(data: dict) -> list[str]:
@@ -80,8 +95,6 @@ def _validate(data: dict) -> list[str]:
             for key in ("where", "what", "why", "better"):
                 if not str(it.get(key) or "").strip():
                     errs.append(f"inefficiencies[{i}] 缺 {key}")
-            if str(it.get("kind") or "").strip().lower() not in _KINDS:
-                errs.append(f"inefficiencies[{i}].kind 必须是 waste|duplicate|costly")
     return errs
 
 
@@ -99,8 +112,6 @@ def _validate_workflow(data: dict, sources: dict[str, str]) -> list[str]:
         for key in ("where", "what", "why", "better"):
             if not str(it.get(key) or "").strip():
                 errs.append(f"workflow_inefficiencies[{i}] 缺 {key}")
-        if str(it.get("kind") or "").strip().lower() not in _KINDS:
-            errs.append(f"workflow_inefficiencies[{i}].kind 必须是 waste|duplicate|costly")
         p, _, _ = parse_loc(str(it.get("where") or ""))
         if p and p not in sources:
             errs.append(f"workflow_inefficiencies[{i}].where 指向不存在的文件: {it.get('where')}")
@@ -388,7 +399,7 @@ def workflow_review(
             continue
         fids = [str(x) for x in (it.get("functions") or []) if str(x).strip()]
         out.append({
-            "kind": str(it.get("kind") or "waste").strip().lower(),
+            "kind": _norm_kind(it.get("kind")),
             "function_id": ",".join(fids) or "workflow",
             "where": str(it.get("where") or "").strip(),
             "what": str(it.get("what") or "").strip(),
@@ -436,7 +447,7 @@ def build(
         for it in data.get("inefficiencies", []):
             item = {k: it.get(k) for k in ("kind", "where", "what", "why", "better", "gain")}
             item["function_id"] = fid
-            item["kind"] = str(item.get("kind") or "waste").strip().lower()
+            item["kind"] = _norm_kind(item.get("kind"))
             item["what"] = str(item.get("what") or "").strip()
             item["why"] = str(item.get("why") or "").strip()
             item["better"] = str(item.get("better") or "").strip()

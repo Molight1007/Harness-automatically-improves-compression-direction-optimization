@@ -17,6 +17,25 @@ from squeeze.v3util import REVIEW_METHOD, ask_valid, num_lines, parse_loc, snipp
 
 _VERDICTS = {"active", "superseded", "unwired"}
 _LOW_ACTIONS = {"delete", "rewrite", "merge"}
+_ACTION_ALIASES = {
+    "delete": "delete", "删除": "delete", "删": "delete",
+    "rewrite": "rewrite", "改写": "rewrite", "重写": "rewrite", "修改": "rewrite",
+    "merge": "merge", "合并": "merge",
+}
+
+
+def _clean(s: str) -> str:
+    return str(s or "").strip()
+
+
+def _norm_action(value) -> str:
+    s = _clean(value).lower()
+    if s in _ACTION_ALIASES:
+        return _ACTION_ALIASES[s]
+    for key, val in _ACTION_ALIASES.items():
+        if key and key in s:
+            return val
+    return "rewrite"
 
 _SYSTEM = """你在核对一个 Python 项目的功能清单：清单里列出的每一项，是否真的在一次完整运行里被执行、起作用。下面给你其中一个源码分块（真实行号）。
 对每个功能 id 给出：
@@ -48,10 +67,6 @@ _UNCLAIMED_SYSTEM = """下面列出功能清单没有覆盖到的代码符号（
 只依据给定材料，只输出 JSON：
 {"functions":[{"id":"F1 或留空","name":"新增时必填","purpose":"","contract":"","call_path":"","verdict":"active","replaced_by":"none","code_blocks":[{"where":"path.py:10-20","does":"..."}],"relations":["..."]}]}
 """ + "\n" + REVIEW_METHOD
-
-
-def _clean(s: str) -> str:
-    return str(s or "").strip()
 
 
 def _candidate_hint(candidates: list[dict], files: set[str]) -> str:
@@ -129,11 +144,9 @@ def _validate_chunk(data: dict, allowed_ids: set[str], sources: dict[str, str]) 
         if not isinstance(u, dict):
             errs.append(f"low_value[{i}] 不是对象")
             continue
-        for key in ("name", "where", "contract", "why_low_value", "evidence"):
+        for key in ("name", "where", "contract", "why_low_value"):
             if not _clean(u.get(key)):
                 errs.append(f"low_value[{i}] 缺 {key}")
-        if _clean(u.get("action")).lower() not in _LOW_ACTIONS:
-            errs.append(f"low_value[{i}].action 必须是 delete|rewrite|merge")
         where = _clean(u.get("where"))
         if where:
             p, _, _ = parse_loc(where)
@@ -341,8 +354,8 @@ def build(
                 "where": _clean(u.get("where")),
                 "contract": _clean(u.get("contract")),
                 "why_low_value": _clean(u.get("why_low_value")),
-                "action": _clean(u.get("action")).lower(),
-                "evidence": _clean(u.get("evidence")),
+                "action": _norm_action(u.get("action")),
+                "evidence": _clean(u.get("evidence")) or _clean(u.get("where")),
                 "source_chunk": ch["id"],
             })
 
