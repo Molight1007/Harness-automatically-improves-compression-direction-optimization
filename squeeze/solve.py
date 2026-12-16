@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 
 from squeeze import llm
-from squeeze.v3util import as_int, ask_valid, context_for, is_int_like
+from squeeze.v3util import VISIBILITY_RULE, as_int, ask_valid, context_for, is_int_like
 
 _SOL_TYPES = {"delete", "rewrite", "merge", "tool_or_flow"}
 
@@ -24,25 +24,29 @@ _SYSTEM = """你在做优化分析。下面列出一个 AI coding agent 的 harn
    - type：delete | rewrite | merge | tool_or_flow
    - targets：要改的目标数组，每项 {"path":"...","symbol":"...","start":0,"end":0}；如果是新建文件，加 "new":true（symbol 可为空，start/end 为 0）
    - change：具体怎么改（新增文件要说明接口与行为；改流程要说明改哪几行）
+   - function_role：你改的这段代码/功能在一次任务里是做什么的、谁依赖它（写清模型是否直接读它的输出）
+   - visible_info_impact：为什么这个改动不会减少模型能看到的输入（工具输出、对话历史、文件内容、提示词/工具说明）
    - why_it_works：为什么能解决问题、为什么不破坏功能
    - generalization：为什么这个改动是通用机制、与具体仓库/题目/语言无关
    - risk：风险；revert_if：什么情况下回退
 2. 确实无法在仓库内自动修改时：写进 design_flaws，字段：problem_id、where、symptom、root_cause、consequence、evidence（file:line）、suggestion、why_not_auto（缺什么导致不能自动改：外部接口/新数据/并发基建等）。
-3. 每条问题只能出现在 solutions 或 design_flaws 之一。只要当前仓库内能通过改代码解决，就必须写进 solutions，不要用 design_flaw 逃避；design_flaw 只留给确实需要仓库外接口/协议、新数据或新基础设施的问题。
+3. 每条问题只能出现在 solutions 或 design_flaws 之一。只要当前仓库内能通过改代码解决，就必须写进 solutions，不要用 design_flaw 逃避；design_flaw 只留给确实需要仓库外接口/协议、新数据或新基础设施的问题。但如果某个问题唯一能想到的改法是削减模型可见信息（截断/摘要历史、截断工具输出、默认少读文件内容等，见红线），就不许写 solutions，写成 design_flaw 并在 why_not_auto 写明「属于 agent 信息通道的设计约束，不能用削减信息的改动解决」。
 硬规则：
 - 删除仍被调用的功能时，必须同时把调用点列进 targets 一起改（先替换后删除）。
 - 低效实现可用 rewrite（等价简化）、merge（重复留一处）、tool_or_flow（加工具或改流程）。
-- 流程级改动（循环提前退出/早停、跳过重复步骤、目标测试子集、历史裁剪或摘要、前缀稳定化、工具 schema 精简）属于 rewrite 或 tool_or_flow：targets 指向对应函数/类（start/end 可为真实区间或 0），必须给出具体 change，不得因跨函数或需要看多处代码而写 design_flaw。
+- 流程级改动（循环提前退出/早停、跳过重复步骤、目标测试子集、避免重复计算或重复转换、去掉无谓重试）属于 rewrite 或 tool_or_flow：targets 指向对应函数/类（start/end 可为真实区间或 0），必须给出具体 change，不得因跨函数或需要看多处代码而写 design_flaw。
 - 若新实现会替代已有旧实现：必须原地替换并在 targets 里包含旧实现（删除或合并），禁止在旧实现旁新增一套等价实现并存。
 - 泛化：不得针对具体仓库、题号、测试名或语言硬编码/特判（如 django/astropy/sphinx、instance_id、测试 nodeid）；每个 solution 必须填 generalization。
 - 加工具：新增 tools/<name>.py，实现 tool_info()（返回含 name/description/input_schema 的 dict）和 tool_function(...)；tools/__init__.py 用 glob 自动发现，不要改注册表。工具必须通用（不出现仓库名、题号、语言特判）、不引入新依赖、可回退。
-- 不得改变评分规则，不得删除仍在使用的必要功能。
+- 不得改变评分规则，不得删除仍在使用的必要功能。对话历史、工具输出、文件内容、提示词与工具定义属于模型做题所依赖的必要信息，不是冗余。
 只输出 JSON：
-{"solutions":[{"problem_id":"U1","type":"delete","targets":[{"path":"path.py","symbol":"fn","start":70,"end":98}],"change":"...","why_it_works":"...","generalization":"...","risk":"...","revert_if":"..."}],
- "design_flaws":[{"problem_id":"I7","where":"path.py:120","symptom":"...","root_cause":"...","consequence":"...","evidence":"path.py:120","suggestion":"...","why_not_auto":"..."}]}"""
+{"solutions":[{"problem_id":"U1","type":"delete","targets":[{"path":"path.py","symbol":"fn","start":70,"end":98}],"change":"...","function_role":"...","visible_info_impact":"...","why_it_works":"...","generalization":"...","risk":"...","revert_if":"..."}],
+ "design_flaws":[{"problem_id":"I7","where":"path.py:120","symptom":"...","root_cause":"...","consequence":"...","evidence":"path.py:120","suggestion":"...","why_not_auto":"..."}]}
+
+""" + VISIBILITY_RULE
 
 _CONVERT_ADDON = """这一批问题上一轮曾被记为 design_flaw，但已经给出可执行的 suggestion。
-只要能在当前仓库内通过改代码解决（包括循环控制、早停、目标测试子集、历史裁剪、前缀稳定、工具 schema 精简等流程级改动），就必须给出 solutions；不要因为改动跨函数、需要看多处代码或没有运行时数据就退回 design_flaw。
+只要能在当前仓库内通过改代码解决（包括循环控制、早停、目标测试子集、前缀稳定、工具 schema 等流程级改动；不得削减模型可见信息），就必须给出 solutions；不要因为改动跨函数、需要看多处代码或没有运行时数据就退回 design_flaw。
 只有确实需要修改仓库外部接口/协议、依赖新数据或新基础设施时才允许保留 design_flaw，并必须填写 why_not_auto（说明缺什么）。"""
 
 
@@ -109,6 +113,8 @@ def _normalize_solution(s: dict) -> dict:
         "type": str(s.get("type") or "").strip().lower(),
         "targets": targets,
         "change": str(s.get("change") or "").strip(),
+        "function_role": str(s.get("function_role") or "").strip(),
+        "visible_info_impact": str(s.get("visible_info_impact") or "").strip(),
         "why_it_works": str(s.get("why_it_works") or "").strip(),
         "generalization": str(s.get("generalization") or "").strip(),
         "replaces": str(s.get("replaces") or "").strip(),
@@ -167,7 +173,7 @@ def _batch_validate(allowed: set[str], convert_flaws: bool = False):
                     for key in ("start", "end"):
                         if key in t and not is_int_like(t.get(key)):
                             errs.append(f"solutions[{i}].targets[{j}].{key} 必须是整数")
-            for key in ("change", "why_it_works", "generalization"):
+            for key in ("change", "function_role", "visible_info_impact", "why_it_works", "generalization"):
                 if not str(s.get(key) or "").strip():
                     errs.append(f"solutions[{i}] 缺 {key}")
         for i, f in enumerate(flaws):
@@ -322,6 +328,10 @@ def solutions_markdown(data: dict) -> str:
     for s in data.get("solutions", []):
         lines.append(f"## {s.get('problem_id', '')} [{s.get('type', '')}]")
         lines.append(f"- 改动：{s.get('change', '')}")
+        if s.get("function_role"):
+            lines.append(f"- 功能与依赖：{s['function_role']}")
+        if s.get("visible_info_impact"):
+            lines.append(f"- 可见信息影响：{s['visible_info_impact']}")
         lines.append(f"- 为什么有效：{s.get('why_it_works', '')}")
         if s.get("generalization"):
             lines.append(f"- 泛化说明：{s['generalization']}")

@@ -97,7 +97,7 @@ def propose_diff(client: llm.Client, sources: dict[str, str], solution: dict, fe
     )
     if feedback:
         user += (
-            "\n\n上一次输出的 diff 未能应用或与当前源码不符，程序给出的原因：\n"
+            "\n\n上一次输出没有通过程序校验，程序给出的原因：\n"
             + feedback[:1200]
             + "\n请对照上面的当前文件内容逐字核对删除行、上下文与行号，按同样的要求重新输出完整的 ```diff 代码块。"
         )

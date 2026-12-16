@@ -15,28 +15,31 @@ from pathlib import Path
 
 from squeeze import graph as depgraph
 from squeeze import llm, prep
-from squeeze.v3util import StageError, ask_valid, file_of, num_lines
+from squeeze.v3util import VISIBILITY_RULE, StageError, ask_valid, file_of, num_lines
 
 _SYSTEM = """你在分析一个 AI coding agent 的 harness 中某个功能是怎么实现的，并找出低效的实现。
 只分析给定的功能与源码，不要改代码，不要给整棵树重新设计；不要建议针对具体仓库、题目或语言的硬编码/特判，只提出通用机制。
 输入里会附带【提示词与工具清单】（每个 prompts/*.py、tools/*.py 的实际字符数与 tool_info 大小），
-以及该功能相关的提示词/工具源码；请用这些事实分析提示词长度、是否重复、每轮重发、工具 schema 是否过大。
+以及该功能相关的提示词/工具源码；请用这些事实说明提示词、工具说明是怎么给模型用的（不要建议删改模型需要读到的内容）。
 请输出两部分：
 1. implementations：该功能的实现说明（必须至少一条，function_id 填本功能 id）
    - function_id
    - logic：按执行顺序讲清代码逻辑
    - llm_calls：该功能中每次调用大模型的情况（数组，每项含 where、when、what、prompt、tools、note；没有就空数组）
-   - prompt_notes：给 LLM 的提示词有什么特点/问题（长度、重复、是否每轮重发、有没有已无用指令等）
+   - prompt_notes：给 LLM 的提示词有什么特点/问题（长度、重复、有没有已无用指令等）
    - tool_notes：给 LLM 的工具（哪些工具、schema 大小、是否必要等）
 2. inefficiencies：低效实现清单（没有就空数组，不要编造、不要凑数）。重点找「显著影响」的问题：
-   - token 消耗巨大：每轮重发完整历史、提示词或工具 schema 过大、重复调用模型、成功后仍继续、用 LLM 做程序就能做的事等
-   - 时间消耗巨大：串行慢步骤、无谓重试、重复执行整仓测试、循环次数过多等
+   - token 消耗巨大：重复调用模型、成功后仍继续、用 LLM 做程序就能做的事、重复构造或重复转换同样的内容、把同一批测试反复跑等
+   - 时间消耗巨大：串行慢步骤、无谓重试、重复执行整仓测试、循环次数过多、空转等待等
    只报告影响显著的问题（每次任务反复发生，或单次数据量/耗时很大，或能明显减少模型调用/输入 token/等待时间）。
    一次性微小开销（多开一次文件、一个局部变量的小操作、纯代码风格等）不要报告。每个功能最多 4 条，按影响从大到小排序。
    每项必须含：function_id、where（path:行）、kind（token|time|both）、what（现象）、evidence（file:line）、why（为什么会这么耗）、better（更好的替代方案，具体到怎么做）、estimated_gain（尽量给每次任务能省多少调用/token/时间，估不出写 unknown）。
+   better 必须是不减少模型可见信息的做法（见下方红线）；如果某个低效点只能靠削减模型可见信息来解决，就不要报告它。
 只输出 JSON：
 {"implementations":[{"function_id":"F1","logic":"...","llm_calls":[{"where":"path:12","when":"...","what":"...","prompt":"path 或 内联","tools":["..."],"note":"..."}],"prompt_notes":"...","tool_notes":"..."}],
- "inefficiencies":[{"function_id":"F1","where":"path:120","kind":"token","what":"...","evidence":"path:120","why":"...","better":"...","estimated_gain":"..."}]}"""
+ "inefficiencies":[{"function_id":"F1","where":"path:120","kind":"token","what":"...","evidence":"path:120","why":"...","better":"...","estimated_gain":"..."}]}
+
+""" + VISIBILITY_RULE
 
 
 def _validate(data: dict) -> list[str]:
@@ -73,7 +76,7 @@ def _validate(data: dict) -> list[str]:
 
 _CONSOLIDATE_SYSTEM = """下面是分析一个 AI coding agent 的 harness 各功能实现后得到的全部低效点（编号 I*，共 __N__ 条）。
 你的任务是把它们按「同一根因 / 同一类问题」归并成若干组，供下一阶段逐组解决：
-- 同一类问题被不同功能重复报出时（例如多个功能都指出每轮重发完整历史、多份重复的 schema 过大），必须并入同一组，只保留描述最清楚、影响最大的一条作为代表。
+- 同一类问题被不同功能重复报出时（例如多个功能都指出同一个重复执行步骤、同一处重复调用模型），必须并入同一组，只保留描述最清楚、影响最大的一条作为代表。
 - 每组给：pattern（一句话概括这类问题）、ids（属于该组的全部编号，必须覆盖全部输入编号，每个编号只出现一次）、keep_ids（组内最值得交给下一阶段解决的代表，通常 1 条；影响特别大的组可给 2 条，第一项是首选）。
 - 组按影响从大到小排序；最多 __MAX__ 组。不要丢掉任何编号。
 只输出 JSON：{"groups":[{"pattern":"...","ids":["I1","I5"],"keep_ids":["I5"]}],"drop_note":"一句话说明分组口径"}"""

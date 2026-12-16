@@ -21,6 +21,8 @@ _SYSTEM = """你在审计一个 AI coding agent 的 harness。第一阶段已经
 2. 发现「不需要的功能」：有的功能在一次次更新后失去存在意义（被新机制取代、依赖的流程已删除、只服务已废弃路径、从未真正接入、只剩历史残留等）。
    对每个这样的功能，写清：name、where（path:行）、former_purpose（原本存在意义）、why_obsolete（为什么现在不需要，依据代码事实/行号）、replaced_by（替代它的代码 file:line，没有就写 none）、keep_risk（继续保留会带来什么不可预测风险）、action（delete）。
 如果输入末尾附了【程序侧静态候选】（程序扫描出的零引用/纯转发函数或整文件），它只是线索：可能被 getattr、注册表或动态导入调用，必须结合调用关系自行确认；确认确已失去意义才写进 useless，不确定就不要报。
+判断「不需要」之前，先讲清它原本在一次任务里做什么（former_purpose）、谁依赖它；零引用只是线索，只有能确认它已被现有机制完整取代（replaced_by 写清接管它的代码）或从未接入/流程已删除，才算 useless。说不清用途、只是「没搜到调用」的，不要报。
+还要注意：给模型看的提示词、工具输出、对话历史等是 agent 做题所依赖的信息，不是冗余，不能判为无用。
 只依据给定代码，不要猜。没有无用功能就返回空数组，不要凑数。
 输出 JSON：
 {"functions":[{"id":"F1","name":"","responsibility":"...","purpose":"...","code_blocks":[{"where":"path:10-40","does":"..."}],"relations":["与 F2：调用 ..."],"status":"active|suspect_useless"}],

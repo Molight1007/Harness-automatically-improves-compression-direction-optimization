@@ -10,9 +10,10 @@
 
 map/audit/findings are read-only (no source edits). compress snapshots before editing; a failed
 proposal rolls back alone and a failed final static check restores the whole tree. The model's diff
-is normalized by programs before writing; one failed attempt is retried with feedback. Gates only
-block clear bugs; a generalization gate rejects task/repo-specific hardcoding. Evaluation decides
-later whether a change is worth keeping. Anchors: docs/squeeze-v3-design.md.
+is normalized by programs before writing; one failed attempt is retried with feedback. Gates block
+clear bugs and reject task/repo-specific hardcoding; an LLM review gate rejects changes that
+reduce what the solving model can see or break live workflow steps. Evaluation decides later
+whether a change is worth keeping. Anchors: docs/squeeze-v3-design.md.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ import sys
 from pathlib import Path
 
 from squeeze import audit as audit_mod
-from squeeze import gates, harnessmap, impl as impl_mod, ledger, llm, normalize, patch, prep, rewrite, solve
+from squeeze import gates, harnessmap, impl as impl_mod, ledger, llm, normalize, patch, prep, review, rewrite, solve
 from squeeze import v3util, verify
 from squeeze import graph as depgraph
 from squeeze import k as kmod
@@ -193,7 +194,7 @@ def _apply_one(root: Path, out: Path, client: llm.Client, sol: dict, idx: int, e
         "targets": targets, "applied": False, "reason": "",
         "changed_files": [], "new_files": [], "attempts": 0,
         "normalized": [], "warnings": [], "target_spans": [], "delta_k": 0,
-        "generalization": str(sol.get("generalization") or ""),
+        "generalization": str(sol.get("generalization") or ""), "review": {},
     }
     if not targets:
         res["reason"] = "方案没有 targets"
@@ -243,6 +244,18 @@ def _apply_one(root: Path, out: Path, client: llm.Client, sol: dict, idx: int, e
         if spec_errs:
             res["reason"] = "泛化门: " + "；".join(spec_errs[:3])
             feedback = res["reason"]
+            continue
+        try:
+            rev = review.review_change(client, sol, norm.diff, out / "raw", f"{idx:02d}-{attempt}")
+        except v3util.StageError as exc:
+            res["reason"] = f"审查门调用失败: {exc}"
+            feedback = "审查步骤没有拿到合法结果，请重新给出这份改动。"
+            continue
+        res["review"] = rev
+        if rev["verdict"] != "allow":
+            res["reason"] = "审查门: " + (rev["reason"] or "未通过")
+            hint = rev.get("suggested_fix") or ""
+            feedback = res["reason"] + (("；建议改法：" + hint) if hint and hint.lower() != "none" else "")
             continue
         before_py = prep.read_py(root)
         try:

@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from squeeze import audit, cli, gates, impl, k, llm, normalize, rewrite, solve, v3util
+from squeeze import audit, cli, gates, impl, k, llm, normalize, review, rewrite, solve, v3util
 
 
 # ------------------------------------------------------------------ k
@@ -137,12 +137,17 @@ def test_batch_validate_requires_generalization_and_flaw_reason():
     ok_sol = {
         "problem_id": "I2", "type": "rewrite",
         "targets": [{"path": "a.py", "symbol": "f", "start": 0, "end": 0}],
-        "change": "c", "why_it_works": "w", "generalization": "g",
+        "change": "c", "function_role": "r", "visible_info_impact": "same input",
+        "why_it_works": "w", "generalization": "g",
     }
     assert v({"solutions": [ok_sol], "design_flaws": []}) == []
 
     no_gen = {k2: ok_sol[k2] for k2 in ok_sol if k2 != "generalization"}
     assert any("generalization" in e for e in v({"solutions": [no_gen], "design_flaws": []}))
+    no_role = {k2: ok_sol[k2] for k2 in ok_sol if k2 != "function_role"}
+    assert any("function_role" in e for e in v({"solutions": [no_role], "design_flaws": []}))
+    no_impact = {k2: ok_sol[k2] for k2 in ok_sol if k2 != "visible_info_impact"}
+    assert any("visible_info_impact" in e for e in v({"solutions": [no_impact], "design_flaws": []}))
 
     flaw = {
         "problem_id": "I2", "where": "a.py:1", "symptom": "s", "root_cause": "r",
@@ -152,6 +157,13 @@ def test_batch_validate_requires_generalization_and_flaw_reason():
     assert any("why_not_auto" in e for e in v_convert({"solutions": [], "design_flaws": [flaw]}))
     flaw2 = dict(flaw, why_not_auto="需要外部接口")
     assert v_convert({"solutions": [], "design_flaws": [flaw2]}) == []
+
+
+def test_review_validate_accepts_allow_or_reject_only():
+    assert review._validate({"verdict": "allow", "reason": "等价简化"}) == []
+    assert review._validate({"verdict": "REJECT", "reason": "截断历史"}) == []
+    assert review._validate({"verdict": "maybe", "reason": "x"})
+    assert review._validate({"verdict": "allow"})
 
 
 # ------------------------------------------------------------------ context_for
@@ -304,7 +316,7 @@ def test_apply_one_records_single_item_delta_k(tmp_path):
         "-    return x\n"
         "```\n"
     )
-    client = _SeqClient([raw])
+    client = _SeqClient([raw, json.dumps({"verdict": "allow", "reason": "删除零引用函数"}, ensure_ascii=False)])
     sol = {
         "problem_id": "U1", "type": "delete",
         "targets": [{"path": "coding_agent.py", "symbol": "unused_helper", "start": 7, "end": 9}],
@@ -314,4 +326,46 @@ def test_apply_one_records_single_item_delta_k(tmp_path):
     assert res["applied"], res["reason"]
     assert res["attempts"] == 1
     assert res["delta_k"] == -3
+    assert res["review"]["verdict"] == "allow"
     assert "unused_helper" not in (root / "coding_agent.py").read_text(encoding="utf-8")
+
+
+def test_apply_one_blocks_review_reject_and_retries(tmp_path):
+    root = tmp_path / "agent"
+    root.mkdir()
+    (root / "coding_agent.py").write_text(
+        "def main():\n    return 1\n\n\ndef self_improve():\n    return 2\n\n\ndef unused_helper():\n    x = 1\n    return x\n",
+        encoding="utf-8",
+    )
+    raw = (
+        "```diff\n"
+        "diff --git a/coding_agent.py b/coding_agent.py\n"
+        "--- a/coding_agent.py\n+++ b/coding_agent.py\n"
+        "@@ -7,4 +7,0 @@\n"
+        "-def unused_helper():\n"
+        "-    x = 1\n"
+        "-    return x\n"
+        "```\n"
+    )
+    reject = json.dumps({
+        "verdict": "reject", "reason": "截断工具输出会让模型看不到完整内容",
+        "suggested_fix": "只删除真正零引用的死代码",
+    }, ensure_ascii=False)
+    allow = json.dumps({"verdict": "allow", "reason": "仅删除零引用函数", "suggested_fix": "none"}, ensure_ascii=False)
+    sol = {
+        "problem_id": "U1", "type": "delete",
+        "targets": [{"path": "coding_agent.py", "symbol": "unused_helper", "start": 7, "end": 9}],
+        "change": "删除无调用的示例函数", "why_it_works": "没有任何引用", "generalization": "通用删除",
+    }
+
+    blocked = cli._apply_one(root, tmp_path / "out1", _SeqClient([raw, reject, raw, reject]), sol, 1, set())
+    assert not blocked["applied"]
+    assert blocked["attempts"] == 2
+    assert "审查门" in blocked["reason"]
+    assert blocked["review"]["verdict"] == "reject"
+    assert "unused_helper" in (root / "coding_agent.py").read_text(encoding="utf-8")
+
+    retried = cli._apply_one(root, tmp_path / "out2", _SeqClient([raw, reject, raw, allow]), sol, 1, set())
+    assert retried["applied"], retried["reason"]
+    assert retried["attempts"] == 2
+    assert retried["review"]["verdict"] == "allow"
