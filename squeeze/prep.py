@@ -34,7 +34,7 @@ def read_py(root: Path) -> dict[str, str]:
 
 def _exclude_reason(rel: str) -> str:
     if rel.startswith("tests/") or "/tests/" in rel:
-        return "tests/ 不是 harness 程序，不参与分析与修改"
+        return "tests/ 为测试目录，不参与分析与修改"
     suffix = Path(rel).suffix.lower()
     if suffix in _DOC_SUFFIXES:
         return "文档，不是程序"

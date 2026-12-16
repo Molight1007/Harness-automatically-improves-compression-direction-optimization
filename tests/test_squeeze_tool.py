@@ -137,17 +137,15 @@ def test_batch_validate_requires_generalization_and_flaw_reason():
     ok_sol = {
         "problem_id": "I2", "type": "rewrite",
         "targets": [{"path": "a.py", "symbol": "f", "start": 0, "end": 0}],
-        "change": "c", "function_role": "r", "visible_info_impact": "same input",
+        "change": "c", "contract": "same output for callers",
         "why_it_works": "w", "generalization": "g",
     }
     assert v({"solutions": [ok_sol], "design_flaws": []}) == []
 
     no_gen = {k2: ok_sol[k2] for k2 in ok_sol if k2 != "generalization"}
     assert any("generalization" in e for e in v({"solutions": [no_gen], "design_flaws": []}))
-    no_role = {k2: ok_sol[k2] for k2 in ok_sol if k2 != "function_role"}
-    assert any("function_role" in e for e in v({"solutions": [no_role], "design_flaws": []}))
-    no_impact = {k2: ok_sol[k2] for k2 in ok_sol if k2 != "visible_info_impact"}
-    assert any("visible_info_impact" in e for e in v({"solutions": [no_impact], "design_flaws": []}))
+    no_contract = {k2: ok_sol[k2] for k2 in ok_sol if k2 != "contract"}
+    assert any("contract" in e for e in v({"solutions": [no_contract], "design_flaws": []}))
 
     flaw = {
         "problem_id": "I2", "where": "a.py:1", "symptom": "s", "root_cause": "r",
@@ -283,8 +281,9 @@ def test_audit_build_injects_static_candidates_into_prompt(tmp_path):
     }
     reply = json.dumps({
         "functions": [{
-            "id": "F1", "name": "used", "responsibility": "r", "purpose": "p",
-            "code_blocks": [{"where": "a.py:4-5", "does": "d"}], "relations": [], "status": "active",
+            "id": "F1", "name": "used", "contract": "c", "call_path": "a.py:4",
+            "verdict": "active", "replaced_by": "",
+            "code_blocks": [{"where": "a.py:4-5", "does": "d"}], "relations": [],
         }],
         "useless": [],
     }, ensure_ascii=False)
@@ -369,3 +368,30 @@ def test_apply_one_blocks_review_reject_and_retries(tmp_path):
     assert retried["applied"], retried["reason"]
     assert retried["attempts"] == 2
     assert retried["review"]["verdict"] == "allow"
+
+
+# ------------------------------------------------------------------ prompt neutrality
+
+
+def test_prompts_are_neutral_and_share_review_method():
+    from squeeze import harnessmap
+
+    prompts = {
+        "REVIEW_METHOD": v3util.REVIEW_METHOD,
+        "S0_CHUNK": harnessmap._SYSTEM_CHUNK,
+        "S0_MERGE": harnessmap._SYSTEM_MERGE,
+        "S1": audit._SYSTEM,
+        "S1_MISSING": audit._MISSING_SYSTEM,
+        "S2": impl._SYSTEM,
+        "S2_CONSOLIDATE": impl._CONSOLIDATE_SYSTEM,
+        "S3": solve._SYSTEM,
+        "S3_CONVERT": solve._CONVERT_ADDON,
+        "S4_REVIEW": review._SYSTEM,
+    }
+    forbidden = ("harness", "coding agent", "coding-agent", "解题", "模型能看到", "评分")
+    for name, text in prompts.items():
+        for bad in forbidden:
+            assert bad not in text, f"{name} 出现 {bad}"
+    for name in ("S1", "S2", "S3"):
+        assert "审查方法" in prompts[name]
+    assert sum(len(x) for x in prompts.values()) < 8000

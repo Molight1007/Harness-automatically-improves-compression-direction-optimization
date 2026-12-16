@@ -12,21 +12,20 @@ from pathlib import Path
 from squeeze import llm, prep
 from squeeze.v3util import as_int, ask_valid, is_int_like, parse_loc
 
-_SYSTEM_CHUNK = """你在阅读一个 AI coding agent（会自我修改的 harness）的源码。下面只给你它的一个源码分块，行号是真实行号。
-请只依据代码事实整理本块内容，不要提修改建议，不要猜没出现的代码：
-1. chunk_summary：这段代码整体负责什么（1-3 句）。
-2. functions：本块中可识别的功能/能力单元，每项 name（简短功能名）、purpose（存在目的）、where（本块内 path:起始行-结束行 列表）。
-3. workflow：按一次任务执行的时间顺序，本块参与的步骤，每项 when（何时触发/阶段）、what（做什么）、where（path:行）、functions（相关功能 name 列表，可空）。
-4. relations：本块功能与其它功能的调用/数据关系，简短字符串列表。
+_SYSTEM_CHUNK = """你在读一个 Python 项目的源码（带真实行号）。请还原它被调用一次时的主要过程，只依据给出的代码事实：
+1. chunk_summary：本块整体负责什么（1-3 句）。
+2. functions：本块承载的功能，每项 name（简短功能名）、purpose（为什么需要它）、where（本块内 path:起始行-结束行 列表）。
+3. workflow：按运行顺序，本块参与的步骤，每项 when（何时触发）、what（做什么）、where（path:行）、functions（相关功能 name，可空）。
+4. relations：与其它功能的调用或数据关系（简短字符串列表）。
 只输出一个 JSON 对象：
 {"chunk_summary":"...","functions":[{"name":"...","purpose":"...","where":["path.py:10-40"]}],"workflow":[{"when":"...","what":"...","where":"path.py:12","functions":["..."]}],"relations":["..."]}"""
 
-_SYSTEM_MERGE = """下面是把一个 AI coding agent 的 harness 按源码分块阅读后得到的局部功能与流程记录。请合并成整个 harness 的统一结果：
-- functions：整个 harness 的功能清单，分配唯一 id（F1、F2、...），每项含 id、name、purpose、where（path:起始行-结束行 的列表，必须来自给定文件与行号）。
-- workflow：按一次任务真实执行的时间顺序排列的全局步骤，每项含 step（从 1 递增）、when、what、where（path:行）、functions（引用上面的功能 id 列表）。
-- relations：功能之间的关系，每项含 from、to（功能 id）、kind（calls/data/prompt/tool 之一）、note。
-- system_summary：几句话说明整个系统是干什么的。
-合并重复功能；只保留能从给定材料确认的内容，不要编造；**每个源码文件必须至少出现在一个 functions[].where 或 workflow[].where 中**。只输出 JSON：
+_SYSTEM_MERGE = """下面是同一个 Python 项目按源码分块阅读后得到的局部记录。请合并成一份完整的结构与流程说明：
+- system_summary：这个项目完整运行一次时做什么。
+- functions：功能清单，每项含唯一 id（F1、F2、...）、name、purpose（存在的理由）、where（path:起始行-结束行 列表，必须来自给定文件与行号）。
+- workflow：按真实执行顺序排列的步骤，每项 step（从 1 递增）、when、what、where（path:行）、functions（功能 id 列表）。
+- relations：功能间关系，每项 from、to（功能 id）、kind（calls|data|prompt|tool 之一）、note。
+合并重复功能；只保留能从给定材料确认的内容，不要编造；每个源码文件必须至少出现在一个 functions[].where 或 workflow[].where 中。只输出 JSON：
 {"system_summary":"...","functions":[{"id":"F1","name":"...","purpose":"...","where":["path.py:10-40"]}],"workflow":[{"step":1,"when":"...","what":"...","where":"path.py:12","functions":["F1"]}],"relations":[{"from":"F1","to":"F2","kind":"calls","note":"..."}]}"""
 
 
@@ -90,7 +89,7 @@ def build(client: llm.Client, sources: dict[str, str], index: dict, chunks: list
         brief
         + "\n\n各分块的阅读结果（JSON）：\n"
         + json.dumps(parts, ensure_ascii=False, indent=1)
-        + "\n\n请合并成统一的 harness 功能地图与工作流，输出 JSON。"
+        + "\n\n请合并成完整的结构与流程说明，输出 JSON。"
     )
     allowed_files = set(sources)
 

@@ -1,9 +1,9 @@
-"""S1 LLM step: confirm what each code block does and find functions that lost their purpose.
+"""S1 LLM step: for each mapped function, write its contract and call path, then verdict.
 
-One call per chunk sees S0 function list + that chunk's full source; the model may confirm
-existing functions or add functions missed by S0 (revising the S0 partition). Missing
-confirmations get one follow-up ask; still missing are recorded as uncovered and cannot
-be edit targets later. Anchors: squeeze-v3-design.md §3.2.
+One call per chunk sees the S0 function list + that chunk's source; the model may add
+functions missed by S0. Verdicts are active / superseded / unwired; only the latter two may
+be listed as useless. Missing confirmations get one follow-up ask; still missing are
+recorded as uncovered. Anchors: squeeze-v3-design.md §3.2.
 """
 
 from __future__ import annotations
@@ -12,26 +12,29 @@ import json
 from pathlib import Path
 
 from squeeze import k as kmod, llm, prep, probe
-from squeeze.v3util import ask_valid, parse_loc, snippet
+from squeeze.v3util import REVIEW_METHOD, ask_valid, parse_loc, snippet
 
-_SYSTEM = """你在审计一个 AI coding agent 的 harness。第一阶段已经得到整个系统的功能清单与工作流；现在给你其中一个源码分块（带真实行号）。
-请完成两件事：
-1. 确认功能：对本块涉及的每个已有功能 id，说明每个代码块负责什么（responsibility）、目的是什么（purpose）、功能之间的联系（relations）。
-   如果你发现 S0 功能清单漏掉或需要拆分出来的功能，可以新增条目：id 留空，必须给出 name、responsibility、purpose、code_blocks（where 指向本块真实代码）。
-2. 发现「不需要的功能」：有的功能在一次次更新后失去存在意义（被新机制取代、依赖的流程已删除、只服务已废弃路径、从未真正接入、只剩历史残留等）。
-   对每个这样的功能，写清：name、where（path:行）、former_purpose（原本存在意义）、why_obsolete（为什么现在不需要，依据代码事实/行号）、replaced_by（替代它的代码 file:line，没有就写 none）、keep_risk（继续保留会带来什么不可预测风险）、action（delete）。
-如果输入末尾附了【程序侧静态候选】（程序扫描出的零引用/纯转发函数或整文件），它只是线索：可能被 getattr、注册表或动态导入调用，必须结合调用关系自行确认；确认确已失去意义才写进 useless，不确定就不要报。
-判断「不需要」之前，先讲清它原本在一次任务里做什么（former_purpose）、谁依赖它；零引用只是线索，只有能确认它已被现有机制完整取代（replaced_by 写清接管它的代码）或从未接入/流程已删除，才算 useless。说不清用途、只是「没搜到调用」的，不要报。
-还要注意：给模型看的提示词、工具输出、对话历史等是 agent 做题所依赖的信息，不是冗余，不能判为无用。
-只依据给定代码，不要猜。没有无用功能就返回空数组，不要凑数。
-输出 JSON：
-{"functions":[{"id":"F1","name":"","responsibility":"...","purpose":"...","code_blocks":[{"where":"path:10-40","does":"..."}],"relations":["与 F2：调用 ..."],"status":"active|suspect_useless"}],
- "useless":[{"name":"...","where":"path:70-98","former_purpose":"...","why_obsolete":"...","replaced_by":"file.py:120 或 none","keep_risk":"...","action":"delete"}]}"""
+_VERDICTS = {"active", "superseded", "unwired"}
 
-_MISSING_SYSTEM = """你在补充确认上一轮遗漏的功能。下面给出遗漏的功能清单（含 S0 的目的与位置）以及对应源码摘录。
-请对每个功能 id 返回一条确认：responsibility（这个代码块负责什么）、purpose（为什么存在）、code_blocks（where/does）、relations、status（active|suspect_useless）。
-只使用给定功能 id，只依据给定材料，不要编造。只输出 JSON：
-{"functions":[{"id":"F1","responsibility":"...","purpose":"...","code_blocks":[{"where":"path:10-40","does":"..."}],"relations":["..."],"status":"active"}]}"""
+_SYSTEM = """你在核对一个 Python 项目的功能清单：清单里列出的每一项，是否真的在一次完整运行里被执行、起作用。下面给你其中一个源码分块（真实行号）。
+对每个功能 id 给出：
+- contract：它应尽的职责（触发时机、输入、产出、消费方）。
+- call_path：从程序入口到它的调用路径（file:line），产出由谁使用；找不到写 none 并说明原因。
+- verdict：active | superseded | unwired（定义见审查方法）；superseded 时填 replaced_by（接管者 file:line）。
+- code_blocks：本块内它的位置与作用（where、does）。
+- relations：与其他功能的联系。
+分块里有清单遗漏的功能可新增（id 留空，给 name、purpose、contract、call_path、verdict、code_blocks）。
+useless：只收 verdict 为 superseded 或 unwired 的功能：name、where、contract、verdict、replaced_by（没有写 none）、evidence（file:line）。
+如果输入末尾附了【程序静态候选】，它只是线索：可能通过动态入口、注册表或字符串被调用，必须在调用链上确认；确认已失效才写进 useless。
+只依据给定代码，不猜。没有就给空数组。只输出 JSON：
+{"functions":[{"id":"F1","name":"","contract":"","call_path":"","verdict":"active","replaced_by":"","code_blocks":[{"where":"path:10-40","does":"..."}],"relations":["..."]}],
+ "useless":[{"name":"...","where":"path:70-98","contract":"...","verdict":"superseded","replaced_by":"file.py:120 或 none","evidence":"file.py:118"}]}
+""" + "\n" + REVIEW_METHOD
+
+_MISSING_SYSTEM = """下面列出上一轮未确认的功能（含名称、purpose 与源码摘录）。请对每个功能 id 返回一条确认：
+contract（应尽的职责：触发时机、输入、产出、消费方）、call_path（入口到它的调用路径，找不到写 none 并说明）、verdict（active | superseded | unwired）、replaced_by（没有写 none）、code_blocks（where、does）、relations。
+只使用给定功能 id，只依据给定材料。只输出 JSON：
+{"functions":[{"id":"F1","contract":"...","call_path":"...","verdict":"active","replaced_by":"none","code_blocks":[{"where":"path:10-40","does":"..."}],"relations":["..."]}]}"""
 
 
 def _clean(s: str) -> str:
@@ -49,9 +52,9 @@ def _candidate_hint(candidates: list[dict], files: set[str]) -> str:
     if not rows:
         return ""
     return (
-        "\n\n【程序侧静态候选】以下符号/文件在静态扫描里没有任何调用点（零引用/纯转发/整文件无人引用）。"
-        "只是线索，可能被 getattr、注册表或动态导入调用，必须结合调用关系自行确认；"
-        "确认无用就写进 useless，不确定就不要报：\n" + "\n".join(rows[:30])
+        "\n\n【程序静态候选】以下符号/文件在静态扫描里没有任何调用点（零引用/纯转发/整文件无人引用）。"
+        "只是线索，可能被动态入口、注册表或字符串调用，必须结合调用关系自行确认；"
+        "确认已失效就写进 useless，不确定就不要报：\n" + "\n".join(rows[:30])
     )
 
 
@@ -68,10 +71,12 @@ def _validate_chunk(data: dict, allowed_ids: set[str], sources: dict[str, str]) 
             errs.append(f"functions[{i}] 不是对象")
             continue
         fid = _clean(f.get("id"))
-        if not _clean(f.get("responsibility")):
-            errs.append(f"functions[{i}] 缺 responsibility")
-        if not _clean(f.get("purpose")):
-            errs.append(f"functions[{i}] 缺 purpose")
+        if not _clean(f.get("contract")):
+            errs.append(f"functions[{i}] 缺 contract")
+        if not _clean(f.get("call_path")):
+            errs.append(f"functions[{i}] 缺 call_path")
+        if _clean(f.get("verdict")).lower() not in _VERDICTS:
+            errs.append(f"functions[{i}].verdict 必须是 active|superseded|unwired")
         cbs = f.get("code_blocks")
         if fid not in allowed_ids:
             if not _clean(f.get("name")):
@@ -93,11 +98,11 @@ def _validate_chunk(data: dict, allowed_ids: set[str], sources: dict[str, str]) 
         if not isinstance(u, dict):
             errs.append(f"useless[{i}] 不是对象")
             continue
-        for key in ("name", "where", "former_purpose", "why_obsolete", "replaced_by", "keep_risk"):
+        for key in ("name", "where", "contract", "replaced_by", "evidence"):
             if not _clean(u.get(key)):
                 errs.append(f"useless[{i}] 缺 {key}")
-        if _clean(u.get("action")).lower() != "delete":
-            errs.append(f"useless[{i}].action 必须是 delete")
+        if _clean(u.get("verdict")).lower() not in ("superseded", "unwired"):
+            errs.append(f"useless[{i}].verdict 必须是 superseded 或 unwired")
         where = _clean(u.get("where"))
         if where:
             p, _, _ = parse_loc(where)
@@ -107,12 +112,13 @@ def _validate_chunk(data: dict, allowed_ids: set[str], sources: dict[str, str]) 
 
 
 def _merge_fields(entry: dict, f: dict) -> None:
-    resp = _clean(f.get("responsibility"))
-    if resp:
-        entry["responsibility"] = resp
-    purpose = _clean(f.get("purpose"))
-    if purpose:
-        entry["purpose"] = purpose
+    for key in ("contract", "call_path", "replaced_by", "purpose"):
+        val = _clean(f.get(key))
+        if val:
+            entry[key] = val
+    verdict = _clean(f.get("verdict")).lower()
+    if verdict in _VERDICTS:
+        entry["verdict"] = verdict
     cbs = f.get("code_blocks")
     if isinstance(cbs, list):
         for cb in cbs:
@@ -124,8 +130,6 @@ def _merge_fields(entry: dict, f: dict) -> None:
     rels = f.get("relations")
     if isinstance(rels, list):
         entry["relations"].extend(str(x) for x in rels if str(x).strip())
-    if str(f.get("status") or "").lower() == "suspect_useless":
-        entry["status"] = "suspect_useless"
 
 
 def build(
@@ -159,8 +163,8 @@ def build(
 
     def slot(key: str) -> dict:
         return confirmed.setdefault(key, {
-            "responsibility": "", "purpose": "", "code_blocks": [],
-            "relations": [], "status": "active",
+            "contract": "", "call_path": "", "verdict": "active", "replaced_by": "",
+            "purpose": "", "code_blocks": [], "relations": [],
         })
 
     for ch in chunks:
@@ -194,11 +198,10 @@ def build(
             useless_raw.append({
                 "name": _clean(u.get("name")),
                 "where": _clean(u.get("where")),
-                "former_purpose": _clean(u.get("former_purpose")),
-                "why_obsolete": _clean(u.get("why_obsolete")),
+                "contract": _clean(u.get("contract")),
+                "verdict": _clean(u.get("verdict")).lower(),
                 "replaced_by": _clean(u.get("replaced_by")),
-                "keep_risk": _clean(u.get("keep_risk")),
-                "action": "delete",
+                "evidence": _clean(u.get("evidence")),
                 "source_chunk": ch["id"],
             })
 
@@ -228,7 +231,7 @@ def build(
     # One follow-up confirmation for any function that no chunk confirmed.
     missing_ids = [
         f["id"] for f in funcs
-        if not (confirmed.get(id_to_key[f["id"]], {}).get("responsibility") or "").strip()
+        if not (confirmed.get(id_to_key[f["id"]], {}).get("contract") or "").strip()
     ]
     if missing_ids:
         items = []
@@ -253,8 +256,10 @@ def build(
                 fid = _clean(f.get("id"))
                 if fid not in allowed:
                     errs.append(f"functions[{i}].id 不在遗漏清单中: {fid}")
-                if not _clean(f.get("responsibility")) or not _clean(f.get("purpose")):
-                    errs.append(f"functions[{i}] 缺 responsibility/purpose")
+                if not _clean(f.get("contract")) or not _clean(f.get("call_path")):
+                    errs.append(f"functions[{i}] 缺 contract/call_path")
+                if _clean(f.get("verdict")).lower() not in _VERDICTS:
+                    errs.append(f"functions[{i}].verdict 必须是 active|superseded|unwired")
             return errs
 
         data = ask_valid(
@@ -268,7 +273,7 @@ def build(
 
     uncovered_functions = [
         f["id"] for f in funcs
-        if not (confirmed.get(id_to_key[f["id"]], {}).get("responsibility") or "").strip()
+        if not (confirmed.get(id_to_key[f["id"]], {}).get("contract") or "").strip()
     ]
     uncovered_files: set[str] = set()
     for f in funcs:
@@ -292,13 +297,17 @@ def build(
         where = [w for w in f.get("where", []) if w]
         if not where:
             where = [cb["where"] for cb in blocks if cb.get("where")]
-        status = "uncovered" if fid in uncovered_functions else conf.get("status", "active")
+        verdict = conf.get("verdict", "active")
+        status = "uncovered" if fid in uncovered_functions else verdict
         merged_functions.append({
             "id": fid,
             "name": f["name"],
             "where": where,
-            "responsibility": conf.get("responsibility") or f.get("purpose", ""),
-            "purpose": conf.get("purpose") or f.get("purpose", ""),
+            "purpose": f.get("purpose") or conf.get("purpose", ""),
+            "contract": conf.get("contract", ""),
+            "call_path": conf.get("call_path", ""),
+            "verdict": verdict,
+            "replaced_by": conf.get("replaced_by", ""),
             "code_blocks": blocks,
             "relations": conf.get("relations", []),
             "status": status,
@@ -325,10 +334,13 @@ def build(
 
 
 def markdown(data: dict) -> str:
-    lines = ["# S1 功能理解与无用功能清单", "", "## 功能确认"]
+    lines = ["# S1 功能核对与无用功能清单", "", "## 功能核对"]
     for f in data.get("functions", []):
-        lines.append(f"- **{f['id']} {f['name']}** [{f.get('status', 'active')}]：{f.get('responsibility', '')}")
-        lines.append(f"  - 目的：{f.get('purpose', '')}")
+        lines.append(f"- **{f['id']} {f['name']}** [{f.get('status', 'active')}]：{f.get('contract', '')}")
+        lines.append(f"  - 用途：{f.get('purpose', '')}")
+        lines.append(f"  - 调用路径：{f.get('call_path', '')}")
+        if f.get("replaced_by") and str(f["replaced_by"]).strip().lower() != "none":
+            lines.append(f"  - 接管者：{f['replaced_by']}")
         for cb in f.get("code_blocks", []):
             lines.append(f"  - 代码块 `{cb.get('where', '')}`：{cb.get('does', '')}")
         if f.get("relations"):
@@ -340,9 +352,8 @@ def markdown(data: dict) -> str:
     if not data.get("useless"):
         lines.append("（无）")
     for u in data.get("useless", []):
-        lines.append(f"- **{u['id']} {u['name']}** @ `{u['where']}`")
-        lines.append(f"  - 原来意义：{u['former_purpose']}")
-        lines.append(f"  - 为什么失效：{u['why_obsolete']}")
-        lines.append(f"  - 替代：{u['replaced_by']}")
-        lines.append(f"  - 保留风险：{u['keep_risk']}")
+        lines.append(f"- **{u['id']} {u['name']}** @ `{u['where']}` [{u.get('verdict', '')}]")
+        lines.append(f"  - 原本职责：{u.get('contract', '')}")
+        lines.append(f"  - 接管者：{u.get('replaced_by', '')}")
+        lines.append(f"  - 证据：{u.get('evidence', '')}")
     return "\n".join(lines) + "\n"

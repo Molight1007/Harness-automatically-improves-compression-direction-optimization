@@ -1,8 +1,8 @@
-"""S4 review gate: LLM critic against visibility/behavior regressions before a diff is applied.
+"""S4 review gate: LLM critic against external-behavior regressions before a diff is applied.
 
-Static gates only catch crashes; this asks whether a change removes what the solving model can
-see (tool output / history / file content / prompt) or deletes/alters behavior still needed at
-runtime. Uncertain answers count as reject. Anchors: squeeze-v3-design.md §4.
+Static gates only catch crashes; this asks whether a change reduces what callers receive
+(return values, file contents, generated text, issued calls) or alters how results are
+computed and judged. Uncertain answers count as reject. Anchors: squeeze-v3-design.md §4.
 """
 
 from __future__ import annotations
@@ -14,14 +14,11 @@ from squeeze import v3util
 
 _VERDICTS = {"allow", "reject"}
 
-_SYSTEM = """你是改动审查员。下面是一个自动改进工具给「会自我修改的 coding agent」提出的改动方案和对应代码 diff。
-这个 agent 做题时，模型能看到的全部输入只有：任务指令与系统提示词、对话历史（含此前每次工具调用返回的完整输出）、当前这次工具的返回文本、工具的名称/说明/参数定义。这些是它完成任务所依赖的信息本身。
-只拒绝以下两类改动：
-A. 让模型能看到的内容变少或变模糊：截断、摘要、折叠或丢弃工具输出或对话历史；文件读取默认只返回一部分（原来返回全文的）；写操作默认不再返回修改后的内容；删除或缩短模型会读到的提示词、工具说明、参数定义。
-B. 删掉或废掉仍在工作的关键步骤（例如不再执行测试、不再评分、不再把结果写回、把正常流程变成不可用），或者让评分、测试结果明显判错。
-以下情况一律允许（allow），不要拒绝：等价简化、修复 bug、增加提前退出或早停、跳过无用的重复步骤、缓存重复计算、调整重试策略或默认参数、修改平局裁决规则、改工具内部实现但返回给模型的内容不变、删除静态确认零引用且不在关键流程里的死代码。
-拿不准时：影响属于 A 或 B 才 reject，否则 allow。
-只输出 JSON：{"verdict":"allow|reject","reason":"一句话","suggested_fix":"若不通过，给出满足要求的最小改法；没有就写 none"}"""
+_SYSTEM = """你在审查一个 Python 项目的改动是否可以应用。依据两条：
+1. 对外可见的信息不变：函数的返回值、写出的文件内容、生成的文本、发起的调用，不得变少、变模糊或被截断。
+2. 对外行为不变：正常流程照常走完（该执行的步骤不得跳过或失效），结果的计算与判定不变。
+落在第 1 或第 2 条的改动判 reject；等价简化、修复缺陷、去掉不改变结果的执行（提前退出、去重复步骤、缓存）、调整重试或默认参数、内部实现改变但对外返回不变、删除无调用的死代码判 allow。拿不准时，只有落在第 1 或第 2 条才 reject。
+只输出 JSON：{"verdict":"allow|reject","reason":"一句话","suggested_fix":"不通过时给出满足要求的最小改法，否则写 none"}"""
 
 
 def _validate(data: dict) -> list[str]:
@@ -39,7 +36,7 @@ def review_change(client, sol: dict, diff: str, raw_dir: Path, tag: str) -> dict
     """One critic call on a normalized diff; returns {'verdict','reason','suggested_fix'}."""
     brief = {
         k: sol.get(k) for k in (
-            "problem_id", "type", "change", "function_role", "visible_info_impact",
+            "problem_id", "type", "change", "contract",
             "why_it_works", "generalization", "risk", "revert_if",
         )
     }
