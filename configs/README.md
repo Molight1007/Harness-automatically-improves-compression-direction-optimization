@@ -1,6 +1,6 @@
 # MCP 外部 server 示例配置
 
-`mcp.example.json` 是 v4 选定的三个只读外部 server；**核心 `evo` 不依赖它们**，通过 `uvx`/`npx` 按需启动。
+`mcp.example.json` 是三个只读外部 MCP server 的示例配置（2026-11-07 实测）；**核心不依赖它们**，通过 `uvx`/`npx` 按需启动。
 
 ## 实测（2026-11-07）
 

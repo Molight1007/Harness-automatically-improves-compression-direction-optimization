@@ -5,12 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "evo"
 version = "0.1.0"
-description = "Harness evolution and simplification experiments"
+description = "Harness evolution and compression experiments"
 requires-python = ">=3.11"
 dependencies = [
     "radon==6.0.1",
     "PyYAML>=6.0",
     "filelock>=3.13",
+    "openai>=1.0",
 ]
 
 [project.optional-dependencies]
@@ -18,7 +19,7 @@ dev = ["pytest>=8"]
 mcp = ["mcp>=1.30,<2"]
 
 [tool.setuptools.packages.find]
-include = ["evo*"]
+include = ["evo*", "squeeze*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

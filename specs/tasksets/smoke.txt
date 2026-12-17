@@ -1,2 +1,0 @@
-terminal-bench/chess-best-move
-terminal-bench/cancel-async-tasks

@@ -9,7 +9,7 @@
 - 数据集是别人的：SWE-bench Verified 子集 + Polyglot 多语言小题。
 - 我们只做外层：压缩判据、实验流程、归因算法。
 
-当前主线代码是 `squeeze/`（压缩方向，2026-12-16）；`evo/` 与 `evo_mcp/` 是前一阶段的实验工具，仍在仓库并带测试。
+当前主线代码是 `squeeze/`（压缩方向，2026-12-17，v8）；`evo/` 与 `evo_mcp/` 是前一阶段的实验工具，仍在仓库并带测试。
 
 ## 三个指标（非补偿，缺一不可）
 
@@ -28,7 +28,7 @@
 | `squeeze/` | 当前主线：压缩/简化方向（S0–S4 流程 + 静态门 + 审查门 + 行为测试门 + 程序侧 diff 规范化），仅依赖标准库与 `openai` |
 | `evo/` | 前一阶段核心库：判据（gate）、度量（kmetrics）、消融、简化、归因、演化编排 |
 | `evo_mcp/` | MCP server（6 只读 + 2 受控写工具） |
-| `tests/` | 68 个测试文件（pytest；`test_squeeze_tool.py` 含 46 个 squeeze 用例） |
+| `tests/` | 67 个测试文件（pytest；`test_squeeze_tool.py` 含 46 个 squeeze 用例） |
 | `specs/` | 任务集清单与基准规格 |
 | `vendor/terminus2/` | 官方 Terminus-2 源码，只读参照，不修改 |
 | `configs/` | 外部 MCP server 示例配置 |
@@ -49,7 +49,7 @@ python -m venv .venv
 # Linux/macOS 换成 .venv/bin/python
 ```
 
-依赖只有 `radon / PyYAML / filelock / pytest`；`mcp` 是可选扩展（`pip install -e ".[mcp]"`）。
+依赖：`radon / PyYAML / filelock / openai`，测试需 `pytest`（`pip install -e ".[dev]"`）；`mcp` 是可选扩展（`pip install -e ".[mcp]"`）。
 **不要引入 numpy / pandas / scipy / matplotlib**——统计口径（dS 不对称、噪声带、δ 地板）是手写的，通用库会覆盖语义。
 
 ## 外部依赖（本仓库不含，按地址自行拉取）

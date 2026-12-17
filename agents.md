@@ -21,8 +21,9 @@ terminal-bench 2.1 只在磁盘允许时用于泛化性验证。RRSI 只借**统
 系统 Python **没装 radon**，直接 `python -m evo` 会 ModuleNotFoundError。一律用工作区 venv：
 
 ```
-.venv\Scripts\python.exe -m pytest                 # 68 个测试文件（静态 979 个 def test_，覆盖 evo 与 squeeze 46 个用例）
+.venv\Scripts\python.exe -m pytest                 # 67 个测试文件（静态 978 个 def test_，覆盖 evo 与 squeeze 46 个用例）
 .venv\Scripts\python.exe -m evo <子命令> --help    # 36 个子命令
+.venv\Scripts\python.exe -m squeeze --help         # 压缩主线（scan/map/audit/findings/compress/report/restore）
 ```
 
 **本地不跑评测**（铁律）：只跑单元测试与 `--help`，任何 Docker / LLM 调用型实验一律上服务器。
@@ -32,7 +33,7 @@ harbor-results harbor-run run simplify workforce simplify-effect incident ai-cle
 compare power version-compare round evolve-round propose diagnose diagnose-merge faults fault-cases
 fault-run report verify-evidence apply`
 
-依赖只有 `radon / PyYAML / filelock / pytest`。**不要引入 numpy、pandas、scipy、matplotlib**——
+依赖：`radon / PyYAML / filelock / openai`，测试需 `pytest`（`evo` 用 radon/PyYAML/filelock，`squeeze` 只用标准库与 `openai`）。**不要引入 numpy、pandas、scipy、matplotlib**——
 统计口径是自己手写的（`evo/domain/stats.py`、`evo/application/power.py`、`evo/domain/gate.py`），
 语义特殊（dS 不对称、噪声带、δ 地板），通用统计库会把它冲掉。
 
@@ -47,9 +48,9 @@ fault-run report verify-evidence apply`
 | `evo_mcp/` | MCP server（6 只读含 office + 2 F 写工具已接） |
 | `squeeze/` | 当前主线（压缩方向）：20 个 `.py`，S0–S4 流程；`tests/test_squeeze_tool.py` 46 个用例 |
 | `configs/` | 外部 MCP server 示例配置（git/Playwright/markitdown，uvx/npx 可用；核心不依赖） |
-| `tests/` | 68 个测试文件（覆盖 evo 与 squeeze；静态 979 个 `def test_`，收集数以 pytest 为准） |
-| `specs/terminus2` `vendor/terminus2` | 对标锚点规格与源码（只读参照） |
-| `specs/tasksets` | 任务集清单与 holdout 划分 |
+| `tests/` | 67 个测试文件（覆盖 evo 与 squeeze；静态 978 个 `def test_`，收集数以 pytest 为准） |
+| `vendor/terminus2` | 对标锚点源码（只读参照） |
+| `specs/tasksets` | 任务集清单（当前：`swe_django_30.txt` / `probe_django_b30.txt`） |
 | `third_party/rrsi` | 对标论文 RRSI 源码（**gitignore**） |
 | `external/` | HGM 仓库、数据集、论文 PDF、22 个对标仓库（**gitignore，不要提交**） |
 | `runs/` | 实验产物（**gitignore**） |
@@ -146,25 +147,19 @@ Auditing（2609.00069）也会归类为 tampering。所以交付的是「替换 
 - 「只有 / 全都 / 唯一 / 没有一篇」开头的句子，必须附穷举清单。
 - 说「某方法缺少 X」之前，必须搜过正文 + 全部附录。
 
-## Skill 使用约定（2026-11-04 复核后）
+## Skill 使用约定（2026-12-17 更新）
 
-用户级 Skill 只留 4 个：`code-symbols`（ast-grep 已装 0.51.1，做结构化查找/改名/删函数）、
-`bug-review`、`deep-research`、`self-improving-agent`。
-插件 7 个：`superpowers` `research-copilot` `architecture-visualization` `Presentations`
-`grillme-matt` `office-docx`（Word 交付）`qoder-context`。
+用户级技能在 `C:\Users\35174\.workbuddy\skills\`，全部中文名（如 `代码审核`、`代码生成规范`、
+`架构图生成`、`代码可视化`、`测试流程`、`临时文件管理`）；2026-11-04 版英文名清单已失效，不要再引用。
 
-- 写/改代码：`superpowers:test-driven-development` → `superpowers:systematic-debugging` → `superpowers:verification-before-completion`
-- 大规模删函数/改符号：`code-symbols`（**必须含同文件内调用**，见纪律 ③）
-- 论文/文献/引用核查：`research-copilot`；泛技术调研：`deep-research`
-- 架构图/流程图：`architecture-visualization`；组会答辩 PPT：`Presentations`
-- 给老师的 Word 交付：`office-docx`
-- 需求不清：`grillme-matt:grill-with-docs` / `to-spec`；实现阶段切回 `superpowers`
+- 写/改代码：先读「代码生成规范」；审核用「代码审核」
+- 架构图/流程图：「架构图生成」或「代码可视化」
+- 临时文件：一律落项目根 `.tmp/`（见「临时文件管理」）
 - `self-improving-agent` 的记录**写到 auto-memory，不要在项目根新建 `.learnings/`**——
   本项目已有 auto-memory + 内部经验库两套记录，不要长第三套。
 
-已删除且**不要再装回来**：`fix-code`（流程委托给不存在的 `.claude/rules/`，且主张 Grep-first，
-与纪律 ③ 相反）、`python-programmer`（要求 no for-loops / 79 字符 / ruff+uv / 详尽文档，
-与 `evo/` 现状 212 个 for 循环、537 行超 79 字符、以及纪律 ① 全面冲突）。
+已删除且**不要再装回来**：`fix-code`（主张 Grep-first，与纪律 ③ 相反）、
+`python-programmer`（no for-loops / 79 字符等，与 `evo/` 现状 212 个 for 循环、537 行超 79 字符、纪律 ① 冲突）。
 
 ## 不要做的事
 
