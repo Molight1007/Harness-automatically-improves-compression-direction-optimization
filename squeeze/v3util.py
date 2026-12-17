@@ -73,13 +73,16 @@ def ask_valid(
     validate,
     max_tokens: int = 10000,
 ) -> dict:
-    """Ask until `validate(data) == []`; one corrective retry, then StageError."""
+    """Ask until `validate(data) == []`; up to 3 attempts, then StageError."""
     msg = user
     errors: list[str] = []
-    for attempt in range(2):
-        t = tag if attempt == 0 else f"{tag}-retry"
+    for attempt in range(3):
+        t = tag if attempt == 0 else (f"{tag}-retry" if attempt == 1 else f"{tag}-retry{attempt}")
         data = ask_json(client, system, msg, t, raw_dir, stage, max_tokens=max_tokens)
-        errors = validate(data)
+        try:
+            errors = validate(data)
+        except Exception as exc:  # noqa: BLE001 - malformed output must become a retry, not a crash
+            errors = [f"校验时遇到无法处理的字段: {type(exc).__name__}: {exc}"]
         if not errors:
             return data
         msg = (
@@ -124,6 +127,45 @@ def parse_loc(loc: str) -> tuple[str, int, int]:
         b = int(m.group(3) or a)
         return m.group(1).strip(), a, max(a, b)
     return s, 0, 0
+
+
+_LOC_SPLIT_RE = re.compile(r"[,;，；\n]+")
+
+
+def loc_list(value) -> list[str]:
+    """Normalize a location field (string, comma/分号 joined string, or list) into location strings."""
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out: list[str] = []
+    for item in items:
+        for part in _LOC_SPLIT_RE.split(str(item or "")):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
+
+
+def first_loc(value, default: str = "") -> str:
+    """First normalized location from a possibly multi-valued location field."""
+    locs = loc_list(value)
+    return locs[0] if locs else default
+
+
+def text_list(value) -> list[str]:
+    """Normalize an id/name field that may be a list or a comma-joined string."""
+    if isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        items = re.split(r"[,;，；\n]+", str(value or ""))
+    return [str(x).strip() for x in items if str(x).strip()]
+
+
+def truthy(value) -> bool:
+    """Boolean coercion for model-produced flags such as `new`."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value or "").strip().lower() in ("true", "1", "yes", "y", "是")
 
 
 def file_of(loc: str) -> str:

@@ -21,7 +21,7 @@ terminal-bench 2.1 只在磁盘允许时用于泛化性验证。RRSI 只借**统
 系统 Python **没装 radon**，直接 `python -m evo` 会 ModuleNotFoundError。一律用工作区 venv：
 
 ```
-.venv\Scripts\python.exe -m pytest                 # 68 个测试文件（静态 969 个 def test_，覆盖 evo 与 squeeze 36 个用例）
+.venv\Scripts\python.exe -m pytest                 # 68 个测试文件（静态 979 个 def test_，覆盖 evo 与 squeeze 46 个用例）
 .venv\Scripts\python.exe -m evo <子命令> --help    # 36 个子命令
 ```
 
@@ -45,9 +45,9 @@ fault-run report verify-evidence apply`
 | `evo/domain/` | 判据与度量：`gate` `kmetrics` `stats` `ablation` `ai_cleanup` `arms` `census` `components` `coreset` `critic` `evolve` `faults` `generalization` `incidents` `ledger` `prestudy` `protection` `protocol` `scan` `state` `verify` `workforce` |
 | `evo/contracts/` | 数据契约 |
 | `evo_mcp/` | MCP server（6 只读含 office + 2 F 写工具已接） |
-| `squeeze/` | 当前主线（压缩方向）：20 个 `.py`，S0–S4 流程；`tests/test_squeeze_tool.py` 36 个用例 |
+| `squeeze/` | 当前主线（压缩方向）：20 个 `.py`，S0–S4 流程；`tests/test_squeeze_tool.py` 46 个用例 |
 | `configs/` | 外部 MCP server 示例配置（git/Playwright/markitdown，uvx/npx 可用；核心不依赖） |
-| `tests/` | 68 个测试文件（覆盖 evo 与 squeeze；静态 969 个 `def test_`，收集数以 pytest 为准） |
+| `tests/` | 68 个测试文件（覆盖 evo 与 squeeze；静态 979 个 `def test_`，收集数以 pytest 为准） |
 | `specs/terminus2` `vendor/terminus2` | 对标锚点规格与源码（只读参照） |
 | `specs/tasksets` | 任务集清单与 holdout 划分 |
 | `third_party/rrsi` | 对标论文 RRSI 源码（**gitignore**） |

@@ -92,4 +92,15 @@ class Client:
         try:
             return json.loads(text[start : end + 1])
         except json.JSONDecodeError as exc:
-            raise LLMError(f"bad JSON: {exc}") from exc
+            last = exc
+        decoder = json.JSONDecoder()
+        for i, ch in enumerate(text):
+            if ch != "{":
+                continue
+            try:
+                obj, _ = decoder.raw_decode(text, i)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                return obj
+        raise LLMError(f"bad JSON: {last}") from last

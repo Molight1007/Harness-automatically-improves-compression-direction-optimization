@@ -15,7 +15,7 @@ from pathlib import Path
 
 from squeeze import graph as depgraph
 from squeeze import llm, prep
-from squeeze.v3util import REVIEW_METHOD, StageError, ask_valid, callsite_context, file_of, num_lines, parse_loc
+from squeeze.v3util import REVIEW_METHOD, StageError, ask_valid, callsite_context, file_of, first_loc, loc_list, num_lines, parse_loc, text_list
 
 _SYSTEM = """你在检查一个 Python 项目的某个功能：它是否真正履行了职责，实现里有没有不改变结果的执行，或重复、代价过高的执行。输入包含功能卡、文件规模清单（程序统计的字符数）、该功能相关的源码与调用点摘录。
 输出两部分：
@@ -112,9 +112,10 @@ def _validate_workflow(data: dict, sources: dict[str, str]) -> list[str]:
         for key in ("where", "what", "why", "better"):
             if not str(it.get(key) or "").strip():
                 errs.append(f"workflow_inefficiencies[{i}] 缺 {key}")
-        p, _, _ = parse_loc(str(it.get("where") or ""))
-        if p and p not in sources:
-            errs.append(f"workflow_inefficiencies[{i}].where 指向不存在的文件: {it.get('where')}")
+        for w in loc_list(it.get("where")):
+            p, _, _ = parse_loc(w)
+            if p and p not in sources:
+                errs.append(f"workflow_inefficiencies[{i}].where 指向不存在的文件: {w}")
     return errs
 
 
@@ -344,7 +345,7 @@ def _ask_function(
         user += "\n\n【调用点上下文（调用本功能的位置）】\n" + call_ctx
     return ask_valid(
         client, _SYSTEM, user, tag=tag, raw_dir=raw_dir, stage="s2",
-        validate=_validate, max_tokens=8000,
+        validate=_validate, max_tokens=12000,
     )
 
 
@@ -391,17 +392,17 @@ def workflow_review(
         "项目一次完整运行的工作流与实现摘要（JSON）：\n" + payload
         + "\n\n请找出跨步骤、跨功能的浪费，输出 JSON。",
         tag="workflow", raw_dir=raw_dir, stage="s2",
-        validate=lambda d: _validate_workflow(d, sources), max_tokens=8000,
+        validate=lambda d: _validate_workflow(d, sources), max_tokens=10000,
     )
     out: list[dict] = []
     for it in data.get("workflow_inefficiencies", []):
         if not isinstance(it, dict):
             continue
-        fids = [str(x) for x in (it.get("functions") or []) if str(x).strip()]
+        fids = text_list(it.get("functions"))
         out.append({
             "kind": _norm_kind(it.get("kind")),
             "function_id": ",".join(fids) or "workflow",
-            "where": str(it.get("where") or "").strip(),
+            "where": first_loc(it.get("where")),
             "what": str(it.get("what") or "").strip(),
             "why": str(it.get("why") or "").strip(),
             "better": str(it.get("better") or "").strip(),
@@ -451,17 +452,18 @@ def build(
             item["what"] = str(item.get("what") or "").strip()
             item["why"] = str(item.get("why") or "").strip()
             item["better"] = str(item.get("better") or "").strip()
-            item["where"] = str(item.get("where") or "").strip()
+            item["where"] = first_loc(item.get("where"))
             item["gain"] = str(item.get("gain") or "unknown").strip()
             ineffs.append(item)
 
     for fn in functions:
         fid = fn["id"]
         files: set[str] = set()
-        for w in fn.get("where", []):
+        for w in loc_list(fn.get("where")):
             files.add(file_of(w))
         for cb in fn.get("code_blocks", []):
-            files.add(file_of(cb.get("where", "")))
+            if isinstance(cb, dict):
+                files.add(file_of(first_loc(cb.get("where"))))
         files = {p for p in files if p in sources}
         if not files:
             uncovered_functions.append(fid)
@@ -474,35 +476,38 @@ def build(
         card = {
             "id": fid, "name": fn.get("name", ""), "purpose": fn.get("purpose", ""),
             "contract": fn.get("contract", ""), "call_path": fn.get("call_path", ""),
-            "where": fn.get("where", []),
+            "where": loc_list(fn.get("where")),
         }
-        locs = [str(w) for w in (fn.get("where") or [])]
+        locs = loc_list(fn.get("where"))
         locs += [
-            str(cb.get("where")) for cb in (fn.get("code_blocks") or [])
-            if isinstance(cb, dict) and cb.get("where")
+            w for cb in (fn.get("code_blocks") or [])
+            if isinstance(cb, dict) for w in loc_list(cb.get("where"))
         ]
         call_ctx = callsite_context(sources, locs, max_chars=3500, max_sites=4)
         seen: set[str] = set()
-        for pi, group in enumerate(groups, 1):
-            data = _ask_function(
-                client, fid, card, manifest, group, sources, raw_dir,
-                tag=f"{fid}-p{pi}",
-                extra=f"（第 {pi}/{len(groups)} 部分）" if len(groups) > 1 else "",
-                call_ctx=call_ctx,
-            )
-            add_reply(data, fid, seen)
-        if fid not in seen:
-            retry_blocks = groups[0] if groups else []
-            data = _ask_function(
-                client, fid, card, manifest, retry_blocks, sources, raw_dir,
-                tag=f"{fid}-missing",
-                extra=(
-                    "\n\n上一次没有返回该功能的 implementations 条目。"
-                    "本次必须返回至少一条 implementations（function_id 填本功能 id，logic 与 contract_check 必填）。"
-                ),
-                call_ctx=call_ctx,
-            )
-            add_reply(data, fid, seen)
+        try:
+            for pi, group in enumerate(groups, 1):
+                data = _ask_function(
+                    client, fid, card, manifest, group, sources, raw_dir,
+                    tag=f"{fid}-p{pi}",
+                    extra=f"（第 {pi}/{len(groups)} 部分）" if len(groups) > 1 else "",
+                    call_ctx=call_ctx,
+                )
+                add_reply(data, fid, seen)
+            if fid not in seen:
+                retry_blocks = groups[0] if groups else []
+                data = _ask_function(
+                    client, fid, card, manifest, retry_blocks, sources, raw_dir,
+                    tag=f"{fid}-missing",
+                    extra=(
+                        "\n\n上一次没有返回该功能的 implementations 条目。"
+                        "本次必须返回至少一条 implementations（function_id 填本功能 id，logic 与 contract_check 必填）。"
+                    ),
+                    call_ctx=call_ctx,
+                )
+                add_reply(data, fid, seen)
+        except StageError:
+            pass
         if fid not in seen:
             uncovered_functions.append(fid)
             uncovered_files.update(files)

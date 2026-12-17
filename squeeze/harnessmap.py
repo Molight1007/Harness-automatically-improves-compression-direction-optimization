@@ -7,25 +7,10 @@ Anchors: squeeze-v3-design.md §3.1.
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 
 from squeeze import llm, prep
-from squeeze.v3util import as_int, ask_valid, is_int_like, parse_loc
-
-_LOC_SPLIT_RE = re.compile(r"[,;，；\n]+")
-
-
-def loc_list(value) -> list[str]:
-    """Normalize a location field that may be a string, comma-joined string, or list of strings."""
-    items = value if isinstance(value, (list, tuple)) else [value]
-    out: list[str] = []
-    for item in items:
-        for part in _LOC_SPLIT_RE.split(str(item or "")):
-            part = part.strip()
-            if part:
-                out.append(part)
-    return out
+from squeeze.v3util import as_int, ask_valid, is_int_like, loc_list, parse_loc, text_list
 
 _SYSTEM_CHUNK = """你在读一个 Python 项目的源码（带真实行号）。请还原它被调用一次时的主要过程，只依据给出的代码事实：
 1. chunk_summary：本块整体负责什么（1-3 句）。
@@ -60,8 +45,8 @@ def _validate_chunk(data: dict) -> list[str]:
                 continue
             if not str(f.get("name") or "").strip() or not str(f.get("purpose") or "").strip():
                 errs.append(f"functions[{i}] 缺 name/purpose")
-            if not isinstance(f.get("where"), list) or not f.get("where"):
-                errs.append(f"functions[{i}] 缺 where 数组")
+            if not loc_list(f.get("where")):
+                errs.append(f"functions[{i}] 缺 where")
     wf = data.get("workflow")
     if not isinstance(wf, list):
         errs.append("workflow 必须是数组")
@@ -122,8 +107,8 @@ def _validate_map(data: dict, allowed_files: set[str]) -> list[str]:
             p, _, _ = parse_loc(w)
             if p and p not in allowed_files:
                 errs.append(f"workflow[{i}].where 指向不存在的文件: {w}")
-        for fid in s.get("functions") or []:
-            if str(fid) not in ids:
+        for fid in text_list(s.get("functions")):
+            if fid not in ids:
                 errs.append(f"workflow[{i}] 引用了不存在的功能 id: {fid}")
     rels = data.get("relations")
     if not isinstance(rels, list):
@@ -159,8 +144,14 @@ def build(client: llm.Client, sources: dict[str, str], index: dict, chunks: list
             "chunk": ch["id"],
             "files": ch["files"],
             "chunk_summary": data.get("chunk_summary", ""),
-            "functions": data.get("functions", []),
-            "workflow": data.get("workflow", []),
+            "functions": [
+                {**f, "where": loc_list(f.get("where"))}
+                for f in data.get("functions", []) if isinstance(f, dict)
+            ],
+            "workflow": [
+                {**w, "where": "; ".join(loc_list(w.get("where"))), "functions": text_list(w.get("functions"))}
+                for w in data.get("workflow", []) if isinstance(w, dict)
+            ],
             "relations": data.get("relations", []),
         })
 
@@ -177,7 +168,7 @@ def build(client: llm.Client, sources: dict[str, str], index: dict, chunks: list
 
     merged = ask_valid(
         client, _SYSTEM_MERGE, merge_user, tag="merge", raw_dir=raw_dir,
-        stage="s0", validate=validate_map, max_tokens=10000,
+        stage="s0", validate=validate_map, max_tokens=14000,
     )
 
     def covered_files(data: dict) -> set[str]:
@@ -203,7 +194,7 @@ def build(client: llm.Client, sources: dict[str, str], index: dict, chunks: list
         )
         retry = ask_valid(
             client, _SYSTEM_MERGE, retry_user, tag="merge-cover", raw_dir=raw_dir,
-            stage="s0", validate=validate_map, max_tokens=10000,
+            stage="s0", validate=validate_map, max_tokens=14000,
         )
         retry_missing = sorted(set(sources) - covered_files(retry))
         if len(retry_missing) <= len(missing_files):
@@ -225,7 +216,7 @@ def build(client: llm.Client, sources: dict[str, str], index: dict, chunks: list
             "when": str(s.get("when") or "").strip(),
             "what": str(s.get("what") or "").strip(),
             "where": "; ".join(loc_list(s.get("where"))),
-            "functions": [str(x) for x in (s.get("functions") or [])],
+            "functions": text_list(s.get("functions")),
         })
     rels = []
     for r in merged.get("relations", []):

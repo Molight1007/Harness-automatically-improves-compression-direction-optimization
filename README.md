@@ -28,7 +28,7 @@
 | `squeeze/` | 当前主线：压缩/简化方向（S0–S4 流程 + 静态门 + 审查门 + 行为测试门 + 程序侧 diff 规范化），仅依赖标准库与 `openai` |
 | `evo/` | 前一阶段核心库：判据（gate）、度量（kmetrics）、消融、简化、归因、演化编排 |
 | `evo_mcp/` | MCP server（6 只读 + 2 受控写工具） |
-| `tests/` | 68 个测试文件（pytest；`test_squeeze_tool.py` 含 36 个 squeeze 用例） |
+| `tests/` | 68 个测试文件（pytest；`test_squeeze_tool.py` 含 46 个 squeeze 用例） |
 | `specs/` | 任务集清单与基准规格 |
 | `vendor/terminus2/` | 官方 Terminus-2 源码，只读参照，不修改 |
 | `configs/` | 外部 MCP server 示例配置 |

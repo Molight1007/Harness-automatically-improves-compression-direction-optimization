@@ -718,3 +718,152 @@ def test_harnessmap_accepts_workflow_where_as_list_or_joined_string():
     assert harnessmap._validate_map(data, {"a.py", "b.py"}) == []
     bad = dict(data, workflow=[{"step": 1, "when": "w", "what": "x", "where": "nope.py:1", "functions": ["F1"]}])
     assert any("不存在" in e for e in harnessmap._validate_map(bad, {"a.py", "b.py"}))
+
+
+# ------------------------------------------------------------------ v8: schema tolerance + failure isolation
+
+
+class _FlakyClient:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = 0
+
+    def ask(self, system, user, tag="", max_tokens=None):
+        item = self.replies[min(self.calls, len(self.replies) - 1)]
+        self.calls += 1
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def test_loc_and_bool_helpers():
+    assert v3util.loc_list("a.py:1, b.py:2；c.py:3") == ["a.py:1", "b.py:2", "c.py:3"]
+    assert v3util.first_loc(["a.py:1", "b.py:2"]) == "a.py:1"
+    assert v3util.text_list("F1, F2") == ["F1", "F2"]
+    assert v3util.truthy("false") is False and v3util.truthy("true") is True
+    assert gates.normalize_target({"path": "a.py", "new": "false"})["new"] is False
+
+
+def test_harnessmap_chunk_where_accepts_string():
+    from squeeze import harnessmap
+
+    data = {
+        "chunk_summary": "s",
+        "functions": [{"name": "n", "purpose": "p", "where": "a.py:1-2"}],
+        "workflow": [{"when": "w", "what": "x", "where": ["a.py:1"], "functions": "F1"}],
+        "relations": [],
+    }
+    assert harnessmap._validate_chunk(data) == []
+
+
+def test_audit_accepts_list_where_and_verdict_aliases():
+    sources = {"a.py": "def f():\n    return 1\n"}
+    data = {
+        "functions": [{
+            "id": "f1", "name": "f", "contract": "c", "call_path": "a.py:1",
+            "verdict": "在用", "replaced_by": "none",
+            "code_blocks": [{"where": ["a.py:1-2"], "does": "d"}], "relations": "r",
+        }],
+        "useless": [],
+        "low_value": [{
+            "name": "g", "where": ["a.py:1-2", "a.py:1"], "contract": "c",
+            "why_low_value": "w", "action": "改写", "evidence": "a.py:1",
+        }],
+    }
+    assert audit._validate_chunk(data, {"F1"}, sources) == []
+    assert audit._norm_id("f1", {"F1"}) == "F1"
+    assert audit._norm_verdict("被取代") == "superseded"
+    assert audit._covered_spans([{"where": "a.py:1-2"}]) == [("a.py", 1, 2)]
+
+
+def test_impl_workflow_where_list_and_functions_string(tmp_path):
+    sources = {"m.py": "def build_history():\n    return 'h'\n"}
+    workflow = [{"step": 1, "when": "开始", "what": "构建历史", "where": "m.py:1", "functions": ["F1"]}]
+    audit_data = {"functions": [{"id": "F1", "name": "建历史", "contract": "c", "where": ["m.py:1-2"], "status": "active"}]}
+    data = {"workflow_inefficiencies": [{
+        "kind": "重复", "where": ["m.py:1", "m.py:2"], "what": "w", "why": "y",
+        "better": "b", "gain": "unknown", "functions": "F1, F2",
+    }]}
+    assert impl._validate_workflow(data, sources) == []
+    reply = json.dumps(data, ensure_ascii=False)
+    out = impl.workflow_review(_SeqClient([reply]), workflow, audit_data, [], [], sources, tmp_path)
+    assert out[0]["where"] == "m.py:1" and out[0]["function_id"] == "F1,F2"
+
+
+def test_impl_build_isolates_function_failure(tmp_path):
+    sources = {"a.py": "def a():\n    return 1\n\n\ndef b():\n    return 2\n"}
+    audit_data = {"functions": [
+        {"id": "F1", "name": "a", "purpose": "p", "contract": "c", "call_path": "a.py:1", "where": ["a.py:1-2"], "status": "active"},
+        {"id": "F2", "name": "b", "purpose": "p", "contract": "c", "call_path": "a.py:5", "where": ["a.py:5-6"], "status": "active"},
+    ]}
+    valid = json.dumps({
+        "implementations": [{"function_id": "F2", "logic": "l", "contract_check": "ok", "llm_calls": []}],
+        "inefficiencies": [],
+    }, ensure_ascii=False)
+    client = _FlakyClient([llm.LLMError("boom"), llm.LLMError("boom"), valid])
+    out = impl.build(client, audit_data, sources, tmp_path, harness_map={"workflow": []})
+    assert out["uncovered_functions"] == ["F1"]
+    assert len(out["implementations"]) == 1 and out["implementations"][0]["function_id"] == "F2"
+
+
+def test_solve_accepts_type_alias():
+    v = solve._batch_validate({"U1": "useless_function"})
+    sol = {
+        "problem_id": "U1", "type": "删除",
+        "targets": [{"path": "a.py", "symbol": "f", "start": 1, "end": 2}],
+        "change": "c", "contract": "c", "why_it_works": "w", "generalization": "g",
+    }
+    assert v({"solutions": [sol], "design_flaws": []}) == []
+    assert solve._normalize_solution(sol)["type"] == "delete"
+
+
+def test_solve_batch_failure_records_auto_flaw_and_continues(tmp_path):
+    sources = {"a.py": "def f():\n    return 1\n"}
+    findings = {"inefficiencies": [
+        {"id": "I1", "function_id": "F1", "where": "a.py:1", "what": "w1", "why": "y", "better": "b", "gain": "unknown"},
+        {"id": "I2", "function_id": "F1", "where": "a.py:1", "what": "w2", "why": "y", "better": "b", "gain": "unknown"},
+    ]}
+    audit_data = {"functions": [], "useless": [], "low_value": []}
+    valid = json.dumps({
+        "solutions": [{
+            "problem_id": "I2", "type": "rewrite",
+            "targets": [{"path": "a.py", "symbol": "f", "start": 1, "end": 2}],
+            "change": "c", "contract": "c", "why_it_works": "w", "generalization": "g",
+        }],
+        "design_flaws": [],
+    }, ensure_ascii=False)
+    client = _FlakyClient([llm.LLMError("net"), llm.LLMError("net"), valid])
+    out = solve.build(client, audit_data, findings, sources, tmp_path, batch_size=1)
+    assert [s["problem_id"] for s in out["solutions"]] == ["I2"]
+    assert len(out["design_flaws"]) == 1 and out["design_flaws"][0]["problem_id"] == "I1"
+    assert out["design_flaws"][0]["auto"] is True and out["design_flaws"][0]["suggestion"] == ""
+
+
+def test_review_accepts_chinese_verdict(tmp_path):
+    assert review._validate({"verdict": "拒绝", "reason": "x"}) == []
+    assert review._validate({"verdict": "不予通过", "reason": "x"}) == []
+    assert review._norm_verdict("不通过") == "reject"
+    assert review._norm_verdict("允许") == "allow"
+    client = _SeqClient([json.dumps({"verdict": "拒绝", "reason": "r"}, ensure_ascii=False)])
+    out = review.review_change(client, {"problem_id": "I1"}, "diff", tmp_path, "1")
+    assert out["verdict"] == "reject"
+
+
+def test_ask_valid_guards_validator_exception(tmp_path):
+    class _Fixed:
+        def __init__(self):
+            self.calls = 0
+
+        def ask(self, *args, **kwargs):
+            self.calls += 1
+            return "{}"
+
+    client = _Fixed()
+    with pytest.raises(v3util.StageError):
+        v3util.ask_valid(client, "s", "u", "t", tmp_path, "s0", validate=lambda d: 1 / 0, max_tokens=100)
+    assert client.calls == 3
+
+
+def test_parse_json_handles_braces_in_prose():
+    text = '说明 {不是 JSON} 然后\n```json\n{"a": {"b": 1}}\n```\n结束}'
+    assert llm.Client.parse_json(text) == {"a": {"b": 1}}

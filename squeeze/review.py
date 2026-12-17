@@ -16,6 +16,21 @@ from pathlib import Path
 from squeeze import v3util
 
 _VERDICTS = {"allow", "reject"}
+_VERDICT_ALIASES = {
+    "allow": "allow", "允许": "allow", "通过": "allow", "同意": "allow", "pass": "allow", "ok": "allow", "approve": "allow",
+    "reject": "reject", "拒绝": "reject", "不通过": "reject", "驳回": "reject", "block": "reject",
+}
+
+
+def _norm_verdict(value) -> str:
+    s = str(value or "").strip().lower()
+    if s in _VERDICT_ALIASES:
+        return _VERDICT_ALIASES[s]
+    if any(k in s for k in ("拒绝", "不通过", "不予通过", "驳回", "reject", "block", "deny")):
+        return "reject"
+    if any(k in s for k in ("允许", "通过", "同意", "allow", "pass", "approve")):
+        return "allow"
+    return s
 
 _SYSTEM = """你在审查一个 Python 项目的改动是否可以应用。你会看到：修改方案、原始问题记录、改动 diff、被改函数的改前/改后代码与调用点摘录。
 只按三条红线判断：
@@ -34,7 +49,7 @@ def _validate(data: dict) -> list[str]:
     errs: list[str] = []
     if not isinstance(data, dict):
         return ["顶层不是 JSON 对象"]
-    if str(data.get("verdict") or "").strip().lower() not in _VERDICTS:
+    if _norm_verdict(data.get("verdict")) not in _VERDICTS:
         errs.append("verdict 必须是 allow 或 reject")
     if not str(data.get("reason") or "").strip():
         errs.append("缺 reason")
@@ -127,7 +142,7 @@ def review_change(
         validate=_validate, max_tokens=2000,
     )
     return {
-        "verdict": str(data.get("verdict") or "").strip().lower(),
+        "verdict": _norm_verdict(data.get("verdict")),
         "reason": str(data.get("reason") or "").strip(),
         "suggested_fix": str(data.get("suggested_fix") or "").strip(),
     }
@@ -151,7 +166,7 @@ def review_overall(
         validate=_validate, max_tokens=2000,
     )
     return {
-        "verdict": str(data.get("verdict") or "").strip().lower(),
+        "verdict": _norm_verdict(data.get("verdict")),
         "reason": str(data.get("reason") or "").strip(),
         "suggested_fix": str(data.get("suggested_fix") or "").strip(),
     }

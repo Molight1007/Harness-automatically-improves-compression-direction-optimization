@@ -39,7 +39,7 @@ def _safe_rel_path(path: str) -> bool:
 
 
 def normalize_target(t: dict) -> dict:
-    from squeeze.v3util import as_int
+    from squeeze.v3util import as_int, truthy
 
     path = str(t.get("path") or "").strip().replace("\\", "/")
     while path.startswith("./"):
@@ -49,7 +49,7 @@ def normalize_target(t: dict) -> dict:
         "symbol": str(t.get("symbol") or "").strip(),
         "start": as_int(t.get("start"), 0),
         "end": as_int(t.get("end"), 0),
-        "new": bool(t.get("new")),
+        "new": truthy(t.get("new")),
     }
 
 

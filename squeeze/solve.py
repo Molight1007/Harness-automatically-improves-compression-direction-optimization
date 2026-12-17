@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 
 from squeeze import llm
-from squeeze.v3util import REVIEW_METHOD, as_int, ask_valid, context_for, is_int_like
+from squeeze.v3util import REVIEW_METHOD, StageError, as_int, ask_valid, context_for, is_int_like, truthy
 
 _SOL_TYPES = {"delete", "rewrite", "merge", "tool_or_flow"}
 _TYPE_RULES = {
@@ -20,6 +20,23 @@ _TYPE_RULES = {
     "low_value": {"delete", "rewrite", "merge"},
     "inefficiency": {"rewrite", "merge", "tool_or_flow"},
 }
+_TYPE_ALIASES = {
+    "delete": "delete", "删除": "delete", "删": "delete",
+    "rewrite": "rewrite", "重写": "rewrite", "改写": "rewrite", "修改": "rewrite",
+    "merge": "merge", "合并": "merge",
+    "tool_or_flow": "tool_or_flow", "tool": "tool_or_flow", "flow": "tool_or_flow",
+    "工具": "tool_or_flow", "流程": "tool_or_flow",
+}
+
+
+def _norm_sol_type(value) -> str:
+    s = str(value or "").strip().lower()
+    if s in _TYPE_ALIASES:
+        return _TYPE_ALIASES[s]
+    for key, val in _TYPE_ALIASES.items():
+        if key and key in s:
+            return val
+    return s
 
 _SYSTEM = """你在为一个 Python 项目出修改方案。下面给出全部问题索引（只用于避免跨问题冲突）和本批要处理的问题（U*：无用或低价值功能；I*：空耗或浪费）及所在函数全文与调用点源码。
 每个问题二选一：
@@ -109,18 +126,16 @@ def _normalize_solution(s: dict) -> dict:
         raw_path = str(t.get("path") or "").strip().replace("\\", "/")
         while raw_path.startswith("./"):
             raw_path = raw_path[2:]
-        new_raw = t.get("new")
-        new_flag = new_raw is True or str(new_raw).strip().lower() in ("true", "1", "yes")
         targets.append({
             "path": raw_path,
             "symbol": str(t.get("symbol") or "").strip(),
             "start": as_int(t.get("start"), 0),
             "end": as_int(t.get("end"), 0),
-            "new": new_flag,
+            "new": truthy(t.get("new")),
         })
     return {
         "problem_id": str(s.get("problem_id") or "").strip(),
-        "type": str(s.get("type") or "").strip().lower(),
+        "type": _norm_sol_type(s.get("type")),
         "targets": targets,
         "change": str(s.get("change") or "").strip(),
         "contract": str(s.get("contract") or "").strip(),
@@ -172,7 +187,7 @@ def _batch_validate(allowed, convert_flaws: bool = False):
             if pid in seen:
                 errs.append(f"问题重复处理: {pid}")
             seen.add(pid)
-            sol_type = str(s.get("type") or "").strip().lower()
+            sol_type = _norm_sol_type(s.get("type"))
             if sol_type not in _SOL_TYPES:
                 errs.append(f"solutions[{i}].type 必须是 {'|'.join(sorted(_SOL_TYPES))}")
             elif kinds.get(pid) in _TYPE_RULES and sol_type not in _TYPE_RULES[kinds[pid]]:
@@ -270,12 +285,30 @@ def build(
     solutions: dict[str, dict] = {}
     flaws: dict[str, dict] = {}
 
+    def auto_flaw(p: dict, symptom: str, detail: str = "") -> dict:
+        return {
+            "problem_id": p["problem_id"],
+            "where": p.get("where", ""),
+            "symptom": symptom,
+            "root_cause": detail or "模型未返回可用方案",
+            "consequence": "该问题没有被处理，仍然留在当前代码中",
+            "evidence": p.get("evidence", p.get("where", "")),
+            "suggestion": "",
+            "why_not_auto": "自动补记（非模型判定）",
+            "auto": True,
+        }
+
     for bi in range(0, len(problems), batch_size):
         batch = problems[bi : bi + batch_size]
-        sols, fls = _ask_batch(
-            client, batch, sources, raw_dir, tag=f"b{bi // batch_size + 1}",
-            hints=hints, all_brief=all_brief,
-        )
+        try:
+            sols, fls = _ask_batch(
+                client, batch, sources, raw_dir, tag=f"b{bi // batch_size + 1}",
+                hints=hints, all_brief=all_brief,
+            )
+        except StageError as exc:
+            for p in batch:
+                flaws[p["problem_id"]] = auto_flaw(p, "S3 批次调用失败，未给出方案", str(exc))
+            continue
         for s in sols:
             item = _normalize_solution(s)
             solutions.setdefault(item["problem_id"], item)
@@ -285,10 +318,15 @@ def build(
 
     missing = [p for p in problems if p["problem_id"] not in solutions and p["problem_id"] not in flaws]
     if missing:
-        sols, fls = _ask_batch(
-            client, missing, sources, raw_dir, tag="missing", hints=hints, missing_only=True,
-            all_brief=all_brief,
-        )
+        try:
+            sols, fls = _ask_batch(
+                client, missing, sources, raw_dir, tag="missing", hints=hints, missing_only=True,
+                all_brief=all_brief,
+            )
+        except StageError as exc:
+            sols, fls = [], []
+            for p in missing:
+                flaws[p["problem_id"]] = auto_flaw(p, "S3 补问调用失败，未给出方案", str(exc))
         for s in sols:
             if s.get("problem_id") in {p["problem_id"] for p in missing}:
                 item = _normalize_solution(s)
@@ -300,16 +338,7 @@ def build(
 
     still = [p for p in problems if p["problem_id"] not in solutions and p["problem_id"] not in flaws]
     for p in still:
-        flaws[p["problem_id"]] = {
-            "problem_id": p["problem_id"],
-            "where": p.get("where", ""),
-            "symptom": "S3 未给出该问题的方案",
-            "root_cause": "模型漏答（补问后仍缺失），程序补记",
-            "consequence": "该问题没有被处理，仍然留在当前代码中",
-            "evidence": p.get("evidence", p.get("where", "")),
-            "suggestion": "检查该问题是否描述准确，补充人工分析",
-            "auto": True,
-        }
+        flaws[p["problem_id"]] = auto_flaw(p, "S3 未给出该问题的方案", "模型漏答（补问后仍缺失），程序补记")
 
     by_id = {p["problem_id"]: p for p in problems}
     convertible = [
@@ -317,10 +346,13 @@ def build(
         if pid in by_id and str(f.get("suggestion") or "").strip()
     ]
     if convertible:
-        sols, fls = _ask_batch(
-            client, convertible, sources, raw_dir, tag="flaw2sol", hints=hints,
-            all_brief=all_brief, convert_flaws=True,
-        )
+        try:
+            sols, fls = _ask_batch(
+                client, convertible, sources, raw_dir, tag="flaw2sol", hints=hints,
+                all_brief=all_brief, convert_flaws=True,
+            )
+        except StageError:
+            sols, fls = [], []
         for s in sols:
             pid = str(s.get("problem_id") or "").strip()
             if pid in by_id:

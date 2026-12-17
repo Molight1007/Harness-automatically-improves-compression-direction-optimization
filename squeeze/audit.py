@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 
 from squeeze import k as kmod, llm, prep, probe
-from squeeze.v3util import REVIEW_METHOD, ask_valid, num_lines, parse_loc, snippet
+from squeeze.v3util import REVIEW_METHOD, ask_valid, first_loc, loc_list, num_lines, parse_loc, snippet
 
 _VERDICTS = {"active", "superseded", "unwired"}
 _LOW_ACTIONS = {"delete", "rewrite", "merge"}
@@ -21,6 +21,11 @@ _ACTION_ALIASES = {
     "delete": "delete", "删除": "delete", "删": "delete",
     "rewrite": "rewrite", "改写": "rewrite", "重写": "rewrite", "修改": "rewrite",
     "merge": "merge", "合并": "merge",
+}
+_VERDICT_ALIASES = {
+    "active": "active", "在用": "active", "启用": "active", "有效": "active",
+    "superseded": "superseded", "被取代": "superseded", "已取代": "superseded",
+    "unwired": "unwired", "未接线": "unwired", "未使用": "unwired", "不可达": "unwired", "闲置": "unwired",
 }
 
 
@@ -36,6 +41,25 @@ def _norm_action(value) -> str:
         if key and key in s:
             return val
     return "rewrite"
+
+
+def _norm_verdict(value) -> str:
+    s = _clean(value).lower()
+    if s in _VERDICT_ALIASES:
+        return _VERDICT_ALIASES[s]
+    for key, val in _VERDICT_ALIASES.items():
+        if key and key in s:
+            return val
+    return s
+
+
+def _norm_id(value, allowed_ids: set[str]) -> str:
+    s = _clean(value)
+    if s in allowed_ids:
+        return s
+    if s.upper() in allowed_ids:
+        return s.upper()
+    return s
 
 _SYSTEM = """你在核对一个 Python 项目的功能清单：清单里列出的每一项，是否真的在一次完整运行里被执行、起作用。下面给你其中一个源码分块（真实行号）。
 对每个功能 id 给出：
@@ -98,12 +122,12 @@ def _validate_chunk(data: dict, allowed_ids: set[str], sources: dict[str, str]) 
         if not isinstance(f, dict):
             errs.append(f"functions[{i}] 不是对象")
             continue
-        fid = _clean(f.get("id"))
+        fid = _norm_id(f.get("id"), allowed_ids)
         if not _clean(f.get("contract")):
             errs.append(f"functions[{i}] 缺 contract")
         if not _clean(f.get("call_path")):
             errs.append(f"functions[{i}] 缺 call_path")
-        if _clean(f.get("verdict")).lower() not in _VERDICTS:
+        if _norm_verdict(f.get("verdict")) not in _VERDICTS:
             errs.append(f"functions[{i}].verdict 必须是 active|superseded|unwired")
         cbs = f.get("code_blocks")
         if fid not in allowed_ids:
@@ -113,11 +137,12 @@ def _validate_chunk(data: dict, allowed_ids: set[str], sources: dict[str, str]) 
                 errs.append(f"functions[{i}] 新功能必须给非空 code_blocks")
         if isinstance(cbs, list):
             for j, cb in enumerate(cbs):
-                if not isinstance(cb, dict) or not _clean(cb.get("where")):
+                if not isinstance(cb, dict):
                     continue
-                p, _, _ = parse_loc(_clean(cb.get("where")))
-                if p and p not in sources:
-                    errs.append(f"functions[{i}].code_blocks[{j}] 指向不存在的文件: {cb.get('where')}")
+                for w in loc_list(cb.get("where")):
+                    p, _, _ = parse_loc(w)
+                    if p and p not in sources:
+                        errs.append(f"functions[{i}].code_blocks[{j}] 指向不存在的文件: {w}")
     ul = data.get("useless")
     if not isinstance(ul, list):
         errs.append("useless 必须是数组")
@@ -126,13 +151,12 @@ def _validate_chunk(data: dict, allowed_ids: set[str], sources: dict[str, str]) 
         if not isinstance(u, dict):
             errs.append(f"useless[{i}] 不是对象")
             continue
-        for key in ("name", "where", "contract", "replaced_by", "evidence"):
+        for key in ("name", "where", "contract", "evidence"):
             if not _clean(u.get(key)):
                 errs.append(f"useless[{i}] 缺 {key}")
-        if _clean(u.get("verdict")).lower() not in ("superseded", "unwired"):
+        if _norm_verdict(u.get("verdict")) not in ("superseded", "unwired"):
             errs.append(f"useless[{i}].verdict 必须是 superseded 或 unwired")
-        where = _clean(u.get("where"))
-        if where:
+        for where in loc_list(u.get("where")):
             p, _, _ = parse_loc(where)
             if p not in sources:
                 errs.append(f"useless[{i}].where 指向不存在的文件: {where}")
@@ -147,8 +171,7 @@ def _validate_chunk(data: dict, allowed_ids: set[str], sources: dict[str, str]) 
         for key in ("name", "where", "contract", "why_low_value"):
             if not _clean(u.get(key)):
                 errs.append(f"low_value[{i}] 缺 {key}")
-        where = _clean(u.get("where"))
-        if where:
+        for where in loc_list(u.get("where")):
             p, _, _ = parse_loc(where)
             if p not in sources:
                 errs.append(f"low_value[{i}].where 指向不存在的文件: {where}")
@@ -160,18 +183,19 @@ def _merge_fields(entry: dict, f: dict) -> None:
         val = _clean(f.get(key))
         if val:
             entry[key] = val
-    verdict = _clean(f.get("verdict")).lower()
+    verdict = _norm_verdict(f.get("verdict"))
     if verdict in _VERDICTS:
         entry["verdict"] = verdict
     cbs = f.get("code_blocks")
     if isinstance(cbs, list):
         for cb in cbs:
-            if isinstance(cb, dict) and _clean(cb.get("where")):
-                entry["code_blocks"].append({
-                    "where": _clean(cb.get("where")),
-                    "does": _clean(cb.get("does")),
-                })
+            if not isinstance(cb, dict):
+                continue
+            for w in loc_list(cb.get("where")):
+                entry["code_blocks"].append({"where": w, "does": _clean(cb.get("does"))})
     rels = f.get("relations")
+    if isinstance(rels, str):
+        rels = [rels]
     if isinstance(rels, list):
         entry["relations"].extend(str(x) for x in rels if str(x).strip())
 
@@ -193,10 +217,10 @@ def symbol_spans(sources: dict[str, str]) -> list[dict]:
 def _covered_spans(entries: list[dict]) -> list[tuple[str, int, int]]:
     spans: list[tuple[str, int, int]] = []
     for f in entries:
-        locs = [str(x) for x in (f.get("where") or [])]
+        locs = loc_list(f.get("where"))
         for cb in f.get("code_blocks") or []:
-            if isinstance(cb, dict) and cb.get("where"):
-                locs.append(str(cb["where"]))
+            if isinstance(cb, dict):
+                locs.extend(loc_list(cb.get("where")))
         for loc in locs:
             p, a, b = parse_loc(loc)
             if p and a > 0:
@@ -247,25 +271,26 @@ def _validate_unclaimed(data: dict, allowed_ids: set[str], sources: dict[str, st
         if not isinstance(f, dict):
             errs.append(f"functions[{i}] 不是对象")
             continue
-        fid = _clean(f.get("id"))
+        fid = _norm_id(f.get("id"), allowed_ids)
         if not fid and not _clean(f.get("name")):
             errs.append(f"functions[{i}] 必须给已有功能 id 或新功能 name")
         for key in ("contract", "call_path"):
             if not _clean(f.get(key)):
                 errs.append(f"functions[{i}] 缺 {key}")
-        if _clean(f.get("verdict")).lower() not in _VERDICTS:
+        if _norm_verdict(f.get("verdict")) not in _VERDICTS:
             errs.append(f"functions[{i}].verdict 必须是 active|superseded|unwired")
         cbs = f.get("code_blocks")
         if not isinstance(cbs, list) or not cbs:
             errs.append(f"functions[{i}] 必须给非空 code_blocks（覆盖认领的符号）")
             continue
         for j, cb in enumerate(cbs):
-            if not isinstance(cb, dict) or not _clean(cb.get("where")):
+            if not isinstance(cb, dict) or not loc_list(cb.get("where")):
                 errs.append(f"functions[{i}].code_blocks[{j}] 缺 where")
                 continue
-            p, _, _ = parse_loc(_clean(cb.get("where")))
-            if p and p not in sources:
-                errs.append(f"functions[{i}].code_blocks[{j}] 指向不存在的文件: {cb.get('where')}")
+            for w in loc_list(cb.get("where")):
+                p, _, _ = parse_loc(w)
+                if p and p not in sources:
+                    errs.append(f"functions[{i}].code_blocks[{j}] 指向不存在的文件: {w}")
     return errs
 
 
@@ -306,7 +331,7 @@ def build(
         })
 
     def absorb(f: dict) -> None:
-        fid = _clean(f.get("id"))
+        fid = _norm_id(f.get("id"), allowed_ids)
         if fid in allowed_ids:
             key = fid
         else:
@@ -329,7 +354,7 @@ def build(
         )
         data = ask_valid(
             client, _SYSTEM, user, tag=f"chunk-{ch['id']}", raw_dir=raw_dir,
-            stage="s1", validate=lambda d: _validate_chunk(d, allowed_ids, sources), max_tokens=9000,
+            stage="s1", validate=lambda d: _validate_chunk(d, allowed_ids, sources), max_tokens=14000,
         )
         for f in data.get("functions", []):
             if isinstance(f, dict):
@@ -339,11 +364,11 @@ def build(
                 continue
             useless_raw.append({
                 "name": _clean(u.get("name")),
-                "where": _clean(u.get("where")),
+                "where": first_loc(u.get("where")),
                 "contract": _clean(u.get("contract")),
-                "verdict": _clean(u.get("verdict")).lower(),
-                "replaced_by": _clean(u.get("replaced_by")),
-                "evidence": _clean(u.get("evidence")),
+                "verdict": _norm_verdict(u.get("verdict")),
+                "replaced_by": _clean(u.get("replaced_by")) or "none",
+                "evidence": _clean(u.get("evidence")) or first_loc(u.get("where")),
                 "source_chunk": ch["id"],
             })
         for u in data.get("low_value", []):
@@ -351,11 +376,11 @@ def build(
                 continue
             low_value_raw.append({
                 "name": _clean(u.get("name")),
-                "where": _clean(u.get("where")),
+                "where": first_loc(u.get("where")),
                 "contract": _clean(u.get("contract")),
                 "why_low_value": _clean(u.get("why_low_value")),
                 "action": _norm_action(u.get("action")),
-                "evidence": _clean(u.get("evidence")) or _clean(u.get("where")),
+                "evidence": _clean(u.get("evidence")) or first_loc(u.get("where")),
                 "source_chunk": ch["id"],
             })
 
@@ -364,17 +389,17 @@ def build(
         rows: list[dict] = []
         for f in funcs:
             conf = confirmed.get(f["id"], {})
-            locs = list(f.get("where") or []) + [
-                cb["where"] for cb in conf.get("code_blocks", []) if cb.get("where")
+            locs = loc_list(f.get("where")) + [
+                w for cb in conf.get("code_blocks", []) for w in loc_list(cb.get("where"))
             ]
             rows.append({"where": locs})
         for key in new_order:
             rows.append({
                 "where": [
-                    cb["where"] for cb in confirmed.get(key, {}).get("code_blocks", []) if cb.get("where")
+                    w for cb in confirmed.get(key, {}).get("code_blocks", []) for w in loc_list(cb.get("where"))
                 ]
             })
-        rows.extend({"where": [str(u.get("where") or "")]} for u in low_value_raw)
+        rows.extend({"where": loc_list(u.get("where"))} for u in low_value_raw)
         return rows
 
     unclaimed = unclaimed_symbols(sources, provisional_entries())
@@ -390,7 +415,7 @@ def build(
                 data = ask_valid(
                     client, _UNCLAIMED_SYSTEM, user, tag="unclaimed-claim", raw_dir=raw_dir,
                     stage="s1", validate=lambda d: _validate_unclaimed(d, allowed_ids, sources),
-                    max_tokens=9000,
+                    max_tokens=12000,
                 )
                 for f in data.get("functions", []):
                     if isinstance(f, dict):
@@ -432,7 +457,7 @@ def build(
         by_id = {f["id"]: f for f in funcs}
         for fid in missing_ids:
             f = by_id[fid]
-            locs = list(f.get("where") or [])
+            locs = loc_list(f.get("where"))
             src = "\n".join(filter(None, [snippet(sources, w, 60) for w in locs[:2]]))
             items.append({
                 "id": fid, "name": f.get("name", ""), "purpose": f.get("purpose", ""),
@@ -472,7 +497,7 @@ def build(
     uncovered_files: set[str] = set()
     for f in funcs:
         if f["id"] in uncovered_functions:
-            for w in f.get("where", []):
+            for w in loc_list(f.get("where")):
                 p, _, _ = parse_loc(w)
                 if p:
                     uncovered_files.add(p)
@@ -495,13 +520,13 @@ def build(
     for f in funcs:
         fid = f["id"]
         conf = confirmed.get(id_to_key[fid], {})
+        where = loc_list(f.get("where"))
         blocks = conf.get("code_blocks") or [
-            {"where": w, "does": f.get("purpose", "")} for w in f.get("where", [])
+            {"where": w, "does": f.get("purpose", "")} for w in where
         ]
-        where = [w for w in f.get("where", []) if w]
         if not where:
-            where = [cb["where"] for cb in blocks if cb.get("where")]
-        verdict = conf.get("verdict", "active")
+            where = [w for cb in blocks for w in loc_list(cb.get("where"))]
+        verdict = _norm_verdict(conf.get("verdict")) or "active"
         status = "uncovered" if fid in uncovered_functions else verdict
         merged_functions.append({
             "id": fid,

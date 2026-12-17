@@ -157,6 +157,15 @@ def _read_only(args, last_stage: str) -> int:
             "status": "stage_failed", "error": str(exc), "meter": client.meter.as_dict(),
         })
         return 4
+    except Exception as exc:  # noqa: BLE001 - record unexpected failures instead of leaving no result file
+        import traceback
+
+        traceback.print_exc()
+        v3util.save_json(out / "result.json", {
+            "status": "stage_error", "error": f"{type(exc).__name__}: {exc}",
+            "meter": client.meter.as_dict(),
+        })
+        return 4
 
 
 def cmd_map(args: argparse.Namespace) -> int:
@@ -242,7 +251,7 @@ def _apply_one(
             res["reason"] = "模型未返回可用 diff"
             feedback = "上一次没有返回可用的 ```diff 代码块。"
             continue
-        (out / "raw" / f"s4-{idx:02d}.diff").write_text(diff, encoding="utf-8")
+        (out / "raw" / f"s4-{idx:02d}-a{attempt}.diff").write_text(diff, encoding="utf-8")
         norm = normalize.normalize_diff(diff, sources_now)
         res["normalized"] = norm.report
         if norm.errors:
@@ -367,6 +376,15 @@ def cmd_compress(args: argparse.Namespace) -> int:
         print(f"stage failed: {exc}", file=sys.stderr)
         v3util.save_json(out / "04_result.json", {
             "status": "stage_failed", "error": str(exc),
+            "before_k": before_k, "meter": client.meter.as_dict(),
+        })
+        return 4
+    except Exception as exc:  # noqa: BLE001 - record unexpected failures with the same result contract
+        import traceback
+
+        traceback.print_exc()
+        v3util.save_json(out / "04_result.json", {
+            "status": "stage_error", "error": f"{type(exc).__name__}: {exc}",
             "before_k": before_k, "meter": client.meter.as_dict(),
         })
         return 4
