@@ -480,8 +480,6 @@ def build(
                 p, _, _ = parse_loc(cb.get("where", ""))
                 if p:
                     uncovered_files.add(p)
-    for s in unclaimed:
-        uncovered_files.add(s["path"])
 
     seen_lv: set[tuple[str, str]] = set()
     low_value: list[dict] = []

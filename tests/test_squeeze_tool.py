@@ -489,7 +489,7 @@ def test_audit_records_unclaimed_symbols_when_claim_reply_is_wrong(tmp_path):
     client = _RecClient([chunk_reply, off_target_reply])
     out = audit.build(client, harness_map, chunks, sources, tmp_path, entries=["a.py"])
     assert [s["symbol"] for s in out["uncovered_symbols"]] == ["dead"]
-    assert "a.py" in out["uncovered_files"]
+    assert "a.py" not in out["uncovered_files"]
 
 
 def test_workflow_review_reports_cross_function_waste(tmp_path):
@@ -699,3 +699,22 @@ def test_behavior_tests_unavailable_without_tests_dir(tmp_path):
     res = verify.run_behavior_tests(tmp_path)
     assert res["available"] is False and res["ok"] is True
     assert verify.test_regression(res, res) == []
+
+
+def test_harnessmap_accepts_workflow_where_as_list_or_joined_string():
+    from squeeze import harnessmap
+
+    data = {
+        "system_summary": "s",
+        "functions": [{"id": "F1", "name": "n", "purpose": "p", "where": ["a.py:1-2"]}],
+        "workflow": [
+            {"step": 1, "when": "w", "what": "x", "where": ["a.py:1", "b.py:2-3"], "functions": ["F1"]},
+            {"step": 2, "when": "w", "what": "y", "where": "a.py:1, b.py:2", "functions": ["F1"]},
+        ],
+        "relations": [{"from": "F1", "to": "F1", "kind": "calls", "note": ""}],
+    }
+    assert harnessmap.loc_list(["a.py:1", "b.py:2; c.py:3"]) == ["a.py:1", "b.py:2", "c.py:3"]
+    assert harnessmap.loc_list("a.py:1，b.py:2") == ["a.py:1", "b.py:2"]
+    assert harnessmap._validate_map(data, {"a.py", "b.py"}) == []
+    bad = dict(data, workflow=[{"step": 1, "when": "w", "what": "x", "where": "nope.py:1", "functions": ["F1"]}])
+    assert any("不存在" in e for e in harnessmap._validate_map(bad, {"a.py", "b.py"}))

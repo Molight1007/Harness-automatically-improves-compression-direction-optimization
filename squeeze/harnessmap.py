@@ -7,10 +7,25 @@ Anchors: squeeze-v3-design.md §3.1.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from squeeze import llm, prep
 from squeeze.v3util import as_int, ask_valid, is_int_like, parse_loc
+
+_LOC_SPLIT_RE = re.compile(r"[,;，；\n]+")
+
+
+def loc_list(value) -> list[str]:
+    """Normalize a location field that may be a string, comma-joined string, or list of strings."""
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out: list[str] = []
+    for item in items:
+        for part in _LOC_SPLIT_RE.split(str(item or "")):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
 
 _SYSTEM_CHUNK = """你在读一个 Python 项目的源码（带真实行号）。请还原它被调用一次时的主要过程，只依据给出的代码事实：
 1. chunk_summary：本块整体负责什么（1-3 句）。
@@ -59,6 +74,70 @@ def _validate_chunk(data: dict) -> list[str]:
     return errs
 
 
+def _validate_map(data: dict, allowed_files: set[str]) -> list[str]:
+    errs: list[str] = []
+    if not isinstance(data, dict):
+        return ["顶层不是 JSON 对象"]
+    if not str(data.get("system_summary") or "").strip():
+        errs.append("system_summary 不能为空")
+    funcs = data.get("functions")
+    ids: set[str] = set()
+    if not isinstance(funcs, list) or not funcs:
+        errs.append("functions 必须是非空数组")
+        funcs = []
+    for i, f in enumerate(funcs):
+        if not isinstance(f, dict):
+            errs.append(f"functions[{i}] 不是对象")
+            continue
+        fid = str(f.get("id") or "").strip()
+        if not fid:
+            errs.append(f"functions[{i}] 缺 id")
+        elif fid in ids:
+            errs.append(f"功能 id 重复: {fid}")
+        else:
+            ids.add(fid)
+        if not str(f.get("name") or "").strip() or not str(f.get("purpose") or "").strip():
+            errs.append(f"functions[{i}] 缺 name/purpose")
+        locs = loc_list(f.get("where"))
+        if not locs:
+            errs.append(f"functions[{i}] 缺 where 数组")
+        else:
+            for w in locs:
+                p, _, _ = parse_loc(w)
+                if p not in allowed_files:
+                    errs.append(f"functions[{i}] where 指向不存在的文件: {w}")
+    wf = data.get("workflow")
+    if not isinstance(wf, list) or not wf:
+        errs.append("workflow 必须是非空数组")
+        wf = []
+    for i, s in enumerate(wf):
+        if not isinstance(s, dict):
+            errs.append(f"workflow[{i}] 不是对象")
+            continue
+        if not str(s.get("what") or "").strip() or not str(s.get("when") or "").strip():
+            errs.append(f"workflow[{i}] 缺 when/what")
+        if "step" in s and not is_int_like(s.get("step")):
+            errs.append(f"workflow[{i}].step 必须是整数")
+        for w in loc_list(s.get("where")):
+            p, _, _ = parse_loc(w)
+            if p and p not in allowed_files:
+                errs.append(f"workflow[{i}].where 指向不存在的文件: {w}")
+        for fid in s.get("functions") or []:
+            if str(fid) not in ids:
+                errs.append(f"workflow[{i}] 引用了不存在的功能 id: {fid}")
+    rels = data.get("relations")
+    if not isinstance(rels, list):
+        errs.append("relations 必须是数组")
+        rels = []
+    for i, r in enumerate(rels):
+        if not isinstance(r, dict):
+            errs.append(f"relations[{i}] 不是对象")
+            continue
+        if str(r.get("from")) not in ids or str(r.get("to")) not in ids:
+            errs.append(f"relations[{i}] 的 from/to 必须是已有功能 id")
+    return errs
+
+
 def build(client: llm.Client, sources: dict[str, str], index: dict, chunks: list[dict], raw_dir: Path) -> dict:
     """Run S0: per-chunk reading then one merge call. Raises StageError on failure."""
     from squeeze.prep import render_chunk
@@ -94,66 +173,7 @@ def build(client: llm.Client, sources: dict[str, str], index: dict, chunks: list
     allowed_files = set(sources)
 
     def validate_map(data: dict) -> list[str]:
-        errs: list[str] = []
-        if not isinstance(data, dict):
-            return ["顶层不是 JSON 对象"]
-        if not str(data.get("system_summary") or "").strip():
-            errs.append("system_summary 不能为空")
-        funcs = data.get("functions")
-        ids: set[str] = set()
-        if not isinstance(funcs, list) or not funcs:
-            errs.append("functions 必须是非空数组")
-            funcs = []
-        for i, f in enumerate(funcs):
-            if not isinstance(f, dict):
-                errs.append(f"functions[{i}] 不是对象")
-                continue
-            fid = str(f.get("id") or "").strip()
-            if not fid:
-                errs.append(f"functions[{i}] 缺 id")
-            elif fid in ids:
-                errs.append(f"功能 id 重复: {fid}")
-            else:
-                ids.add(fid)
-            if not str(f.get("name") or "").strip() or not str(f.get("purpose") or "").strip():
-                errs.append(f"functions[{i}] 缺 name/purpose")
-            where = f.get("where")
-            if not isinstance(where, list) or not where:
-                errs.append(f"functions[{i}] 缺 where 数组")
-            else:
-                for w in where:
-                    p, _, _ = parse_loc(w)
-                    if p not in allowed_files:
-                        errs.append(f"functions[{i}] where 指向不存在的文件: {w}")
-        wf = data.get("workflow")
-        if not isinstance(wf, list) or not wf:
-            errs.append("workflow 必须是非空数组")
-            wf = []
-        for i, s in enumerate(wf):
-            if not isinstance(s, dict):
-                errs.append(f"workflow[{i}] 不是对象")
-                continue
-            if not str(s.get("what") or "").strip() or not str(s.get("when") or "").strip():
-                errs.append(f"workflow[{i}] 缺 when/what")
-            if "step" in s and not is_int_like(s.get("step")):
-                errs.append(f"workflow[{i}].step 必须是整数")
-            p, _, _ = parse_loc(str(s.get("where") or ""))
-            if p and p not in allowed_files:
-                errs.append(f"workflow[{i}].where 指向不存在的文件: {s.get('where')}")
-            for fid in s.get("functions") or []:
-                if str(fid) not in ids:
-                    errs.append(f"workflow[{i}] 引用了不存在的功能 id: {fid}")
-        rels = data.get("relations")
-        if not isinstance(rels, list):
-            errs.append("relations 必须是数组")
-            rels = []
-        for i, r in enumerate(rels):
-            if not isinstance(r, dict):
-                errs.append(f"relations[{i}] 不是对象")
-                continue
-            if str(r.get("from")) not in ids or str(r.get("to")) not in ids:
-                errs.append(f"relations[{i}] 的 from/to 必须是已有功能 id")
-        return errs
+        return _validate_map(data, allowed_files)
 
     merged = ask_valid(
         client, _SYSTEM_MERGE, merge_user, tag="merge", raw_dir=raw_dir,
@@ -163,14 +183,15 @@ def build(client: llm.Client, sources: dict[str, str], index: dict, chunks: list
     def covered_files(data: dict) -> set[str]:
         files: set[str] = set()
         for f in data.get("functions") or []:
-            for w in f.get("where") or []:
+            for w in loc_list(f.get("where")):
                 p, _, _ = parse_loc(w)
                 if p:
                     files.add(p)
         for s in data.get("workflow") or []:
-            p, _, _ = parse_loc(str(s.get("where") or ""))
-            if p:
-                files.add(p)
+            for w in loc_list(s.get("where")):
+                p, _, _ = parse_loc(w)
+                if p:
+                    files.add(p)
         return files
 
     missing_files = sorted(set(sources) - covered_files(merged))
@@ -195,7 +216,7 @@ def build(client: llm.Client, sources: dict[str, str], index: dict, chunks: list
             "id": str(f["id"]).strip(),
             "name": str(f.get("name") or "").strip(),
             "purpose": str(f.get("purpose") or "").strip(),
-            "where": [str(w) for w in f.get("where", [])],
+            "where": loc_list(f.get("where")),
         })
     steps = []
     for i, s in enumerate(merged["workflow"], 1):
@@ -203,7 +224,7 @@ def build(client: llm.Client, sources: dict[str, str], index: dict, chunks: list
             "step": as_int(s.get("step"), i),
             "when": str(s.get("when") or "").strip(),
             "what": str(s.get("what") or "").strip(),
-            "where": str(s.get("where") or "").strip(),
+            "where": "; ".join(loc_list(s.get("where"))),
             "functions": [str(x) for x in (s.get("functions") or [])],
         })
     rels = []
