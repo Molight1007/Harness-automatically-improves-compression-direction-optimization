@@ -375,14 +375,14 @@ _PHASE = {"rewrite": 0, "merge": 0, "tool_or_flow": 0, "delete": 1}
 
 
 def targets_overlap(a: dict, b: dict) -> bool:
-    """True when two targets touch the same file-level or same-function region."""
+    """True when two targets share a file and overlap by symbol name or line range."""
     if a.get("path") != b.get("path"):
         return False
     if a.get("new") or b.get("new"):
         return True
     sa, sb = str(a.get("symbol") or "").strip(), str(b.get("symbol") or "").strip()
-    if sa and sb and sa != sb:
-        return False
+    if sa and sb and sa == sb:
+        return True
     try:
         a1, a2 = int(a.get("start") or 0), int(a.get("end") or 0)
         b1, b2 = int(b.get("start") or 0), int(b.get("end") or 0)

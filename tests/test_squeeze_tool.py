@@ -557,6 +557,36 @@ def test_plan_apply_order_rewrites_first_and_skips_conflicts():
     assert not plan[2].get("_skip_reason")
 
 
+def test_plan_apply_order_skips_same_symbol_with_different_spans():
+    sols = [
+        {"problem_id": "U5", "type": "delete", "targets": [
+            {"path": "config.py", "symbol": "LLMConfig", "start": 12, "end": 61},
+            {"path": "config.py", "symbol": "load_config", "start": 63, "end": 143},
+        ]},
+        {"problem_id": "U8", "type": "delete", "targets": [
+            {"path": "config.py", "symbol": "load_config", "start": 193, "end": 204},
+        ]},
+        {"problem_id": "U9", "type": "delete", "targets": [
+            {"path": "config.py", "symbol": "other", "start": 300, "end": 320},
+        ]},
+    ]
+    plan = solve.plan_apply_order(sols)
+    assert [s["problem_id"] for s in plan] == ["U5", "U8", "U9"]
+    assert not plan[0].get("_skip_reason")
+    assert plan[1].get("_skip_reason") and "U5" in plan[1]["_skip_reason"]
+    assert not plan[2].get("_skip_reason")
+
+
+def test_targets_overlap_rules():
+    base = {"path": "a.py", "symbol": "f", "start": 1, "end": 10}
+    assert solve.targets_overlap(base, dict(base))
+    assert solve.targets_overlap(base, {**base, "start": 50, "end": 60})
+    assert solve.targets_overlap(base, {**base, "symbol": "g", "start": 5, "end": 15})
+    assert not solve.targets_overlap(base, {**base, "symbol": "g", "start": 20, "end": 30})
+    assert not solve.targets_overlap(base, {**base, "path": "b.py"})
+    assert solve.targets_overlap(base, {**base, "new": True, "start": 0, "end": 0})
+
+
 def test_signature_gate_and_refresh_targets():
     before = {"a.py": "def f(x):\n    return x\n\n\ndef g(y):\n    return y\n"}
     after = {"a.py": "def f(x, z=0):\n    return x + z\n\n\ndef g(y):\n    return y\n"}
