@@ -255,10 +255,11 @@ def test_rewrite_uses_k_save_share_when_larger_than_time_share(tmp_path):
     findings = {"inefficiencies": [
         {"id": "I1", "kind": "duplicate", "where": "tools/t.py:10-30", "what": "x", "why": "y"},
     ]}
-    est = score.build_priority(_map(), root=_root(tmp_path), findings=findings,
+    root = _root(tmp_path)
+    est = score.build_priority(_map(), root=root, findings=findings,
                                gains={"I1": {"k_save": 8, "t_save_frac": 0.0, "l_save_frac": 0.0}})
     x = est["issues"][0]
     assert abs(x["benefit"] - 8 / 32) < 1e-6 and x["benefit_source"] == "llm_k" and x["score"] > 0
-    neg = score.build_priority(_map(), root=_root(tmp_path), findings=findings,
+    neg = score.build_priority(_map(), root=root, findings=findings,
                                gains={"I1": {"k_save": -8, "t_save_frac": 0.0, "l_save_frac": 0.0}})
     assert neg["issues"][0]["benefit"] == 0.0 and neg["issues"][0]["benefit_source"] == "unmeasured"
