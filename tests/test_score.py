@@ -270,19 +270,14 @@ def test_rewrite_weight_and_floor_follow_impl_score_but_delete_stays_one(tmp_pat
         "function_scores": {
             "F1": {"impl_score": 2, "score_basis": "差"},
             "F2": {"impl_score": 9, "score_basis": "好"},
-            "F3": {"impl_score": 4, "score_basis": "中", "disposition": "rewrite"},
         },
         "inefficiencies": [
             {"id": "I1", "function_id": "F1", "kind": "costly", "where": "tools/t.py:10-20", "what": "x", "why": "y"},
             {"id": "I2", "function_id": "F2", "kind": "costly", "where": "tools/t.py:21-30", "what": "x", "why": "y"},
         ],
     }
-    audit = {
-        "functions": [{"id": "F3", "where": ["coding_agent.py:5-10"], "code_blocks": []}],
-        "useless": [{"id": "U1", "where": "coding_agent.py:5-10", "verdict": "unwired"}],
-    }
     root = _root(tmp_path)
-    data = score.build_priority(_map(), root=root, audit=audit, findings=findings)
+    data = score.build_priority(_map(), root=root, findings=findings)
     i1 = next(x for x in data["issues"] if x["issue_id"] == "I1")
     i2 = next(x for x in data["issues"] if x["issue_id"] == "I2")
     assert i1["impl_score"] == 2 and abs(i1["impl_weight"] - 1.4) < 1e-9
@@ -294,6 +289,14 @@ def test_rewrite_weight_and_floor_follow_impl_score_but_delete_stays_one(tmp_pat
     assert abs(i1["score"] - expect) < 1e-6 and i1["score"] > i2["score"]
     assert score._impl_weight(None) == 1.0 and score._impl_weight(10) == 1.0
     assert score._score_floor(None) == 0.0 and score._score_floor(10) == 0.0
+    audit = {
+        "functions": [{"id": "F3", "where": ["coding_agent.py:5-10"], "code_blocks": []}],
+        "useless": [{"id": "U1", "where": "coding_agent.py:5-10", "verdict": "unwired"}],
+    }
+    dele = score.build_priority(_map(), root=root, audit=audit, findings={
+        "function_scores": {"F3": {"impl_score": 2, "score_basis": "差", "disposition": "delete"}}})
+    u = dele["issues"][0]
+    assert u["action"] == "delete" and u["impl_score"] == 2 and u["impl_weight"] == 1.0
 
 
 def test_s1_useless_disposition_rewrite_moves_issue_to_modify_queue(tmp_path):
