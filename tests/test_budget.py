@@ -53,13 +53,18 @@ def test_order_solutions_uses_issue_queue_and_matches_issue():
 
 def test_unmatched_solution_goes_last():
     m = _map()
-    pri = score.build_priority(m, metrics={})
+    audit = {"useless": [{"id": "U1", "name": "system_prompt", "where": "prompts/p.py:1-3",
+                          "verdict": "unwired"}]}
+    pri = score.build_priority(m, audit=audit)
     sols = [
         {"problem_id": "X9", "type": "rewrite",
          "targets": [{"path": "coding_agent.py", "symbol": "loop", "start": 5, "end": 10}]},
+        {"problem_id": "U1", "type": "delete",
+         "targets": [{"path": "prompts/p.py", "symbol": "system_prompt", "start": 1, "end": 3}]},
     ]
     ordered = budget.order_solutions(sols, pri, m)
-    assert ordered[0]["_queue"] == "other" and ordered[0]["_prio"] == -1.0
+    assert [x["problem_id"] for x in ordered] == ["U1", "X9"]
+    assert ordered[-1]["_queue"] == "other"
 
 
 def test_gain_estimates_aggregate_per_block():

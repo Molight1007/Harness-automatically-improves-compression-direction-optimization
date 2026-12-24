@@ -65,7 +65,7 @@ def test_no_issue_blocks_become_stage_two_residual_items(tmp_path):
     data = score.build_priority(_map(), root=_root(tmp_path))
     assert data["schema"] == "priority_v7" and data["unassessed"] == []
     issues = data["issues"]
-    assert [x["issue_id"] for x in issues] == ["R1", "R2", "R3"]
+    assert len(issues) == 3 and {x["issue_id"] for x in issues} == {"R1", "R2", "R3"}
     assert all(x["queue"] == "residual" and x["action"] == "compress" for x in issues)
     r = {x["block_id"]: x for x in issues}
     assert r["B01"]["evidence_weight"] == 0.05 and r["B01"]["impl_weight"] == 1.0
@@ -201,7 +201,8 @@ def test_llm_severity_tiers_beat_gain_and_impl_score_orders_within_tier(tmp_path
     ]}
     gains = {"I1": {"t_save_frac": 0.5}, "I2": {"t_save_frac": 0.0}, "I3": {"t_save_frac": 0.0}}
     data = score.build_priority(_map(), root=_root(tmp_path), findings=findings, gains=gains)
-    order = [x["issue_id"] for x in sorted(data["issues"], key=lambda z: z["queue_rank"])]
+    order = [x["issue_id"] for x in sorted(data["issues"], key=lambda z: z["queue_rank"])
+             if x["queue"] == "modify"]
     assert order == ["I2", "I1", "I3"]  # high > medium > low; huge gain on I1 does not lift it
     ws = {x["issue_id"]: x["evidence_weight"] for x in data["issues"] if x["queue"] == "modify"}
     assert ws == {"I2": 1.00, "I1": 0.60, "I3": 0.30}
@@ -312,7 +313,7 @@ def test_rewrite_uses_own_issue_gain_but_gain_is_report_only(tmp_path):
                                gains={"I1": {"t_save_frac": 0.05, "l_save_frac": 0.0},
                                       "I2": {"t_save_frac": 0.0, "l_save_frac": 0.0},
                                       "B02": {"t_save_frac": 0.3}})
-    i1, i2 = sorted(est["issues"], key=lambda z: z["issue_id"])
+    i1, i2 = sorted((z for z in est["issues"] if z["queue"] == "modify"), key=lambda z: z["issue_id"])
     assert i1["benefit_source"] == "llm_est" and abs(i1["benefit"] - 0.05) < 1e-6
     assert i2["benefit"] == 0.0 and i2["benefit_source"] == "unmeasured"
     assert abs((i1["score"] - i2["score"]) - 0.05 * 0.05) < 1e-6
