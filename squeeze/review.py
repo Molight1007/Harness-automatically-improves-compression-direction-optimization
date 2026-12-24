@@ -189,45 +189,148 @@ def _split_oversized(chunk: str, limit: int) -> list[str]:
     return parts
 
 
-def _diff_segments(diff: str, limit: int) -> list[str]:
-    """Pack the whole diff into complete segments, each no longer than `limit` characters."""
-    if len(diff) <= limit:
-        return [diff]
-    pieces: list[str] = []
-    for chunk in _split_diff(diff):
-        if len(chunk) <= limit:
-            pieces.append(chunk)
-        else:
-            pieces.extend(_split_oversized(chunk, limit))
-    segments: list[str] = []
-    cur = ""
-    for piece in pieces:
-        if cur and len(cur) + len(piece) > limit:
-            segments.append(cur)
-            cur = ""
-        cur += piece
-    if cur:
-        segments.append(cur)
-    return segments or [diff]
-
-
 _SYMBOL_DEF = re.compile(r"^(?:async\s+def|def|class)\s+([A-Za-z_]\w*)")
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_DIFF_HEADER = re.compile(r"^diff --git a/\S+ b/(\S+)")
+_MIN_DEF_LEN = 4
+_RELATED_BUDGET = 12000
+
+
+def _chunk_info(chunk: str) -> tuple[frozenset[str], frozenset[str]]:
+    """Files in one file-chunk and, for a deleted file, its module stems."""
+    files: set[str] = set()
+    deleted = False
+    for line in chunk.splitlines():
+        m = _DIFF_HEADER.match(line)
+        if m:
+            files.add(m.group(1))
+        elif line.startswith("deleted file mode"):
+            deleted = True
+    stems: set[str] = set()
+    if deleted:
+        for f in files:
+            base = f.rsplit("/", 1)[-1]
+            stem = base[:-3] if base.endswith(".py") else base
+            if len(stem) >= _MIN_DEF_LEN and not (stem.startswith("__") and stem.endswith("__")):
+                stems.add(stem)
+    return frozenset(files), frozenset(stems)
+
+
+def _piece_meta(text: str, files: frozenset[str] = frozenset(),
+                stems: frozenset[str] = frozenset()) -> dict:
+    """Files, added/removed def-class names, and changed-line identifiers of one diff piece."""
+    out_files: set[str] = set(files)
+    defs: set[str] = set(stems)
+    idents: set[str] = set()
+    for line in text.splitlines():
+        m = _DIFF_HEADER.match(line)
+        if m:
+            out_files.add(m.group(1))
+            continue
+        if line.startswith(("deleted file mode", "+++", "---", "@@", "index ", "similarity ",
+                            "rename ", "new file mode", "old mode", "new mode", "Binary files")):
+            continue
+        if line.startswith(("+", "-")):
+            body = line[1:]
+            idents.update(_IDENT.findall(body))
+            m = _SYMBOL_DEF.match(body.strip())
+            if m:
+                name = m.group(1)
+                if len(name) >= _MIN_DEF_LEN and not (name.startswith("__") and name.endswith("__")):
+                    defs.add(name)
+    return {"files": out_files, "defs": defs, "idents": idents}
+
+
+def _related(a: dict, b: dict) -> bool:
+    """Two diff pieces may interact: same file, or one removes/changes a def the other touches."""
+    if a["files"] & b["files"]:
+        return True
+    return bool((a["defs"] & b["idents"]) or (b["defs"] & a["idents"]))
+
+
+def _related_text(prior: list[str], budget: int) -> tuple[str, bool]:
+    """Join prior related diff texts within `budget`; returns (text, truncated)."""
+    parts: list[str] = []
+    used = 0
+    truncated = False
+    for j, txt in enumerate(prior, 1):
+        header = f"--- 前序相关改动 {j}/{len(prior)} ---\n"
+        remain = budget - used
+        if remain <= len(header):
+            truncated = True
+            break
+        if len(txt) <= remain - len(header):
+            parts.append(header + txt)
+            used += len(header) + len(txt)
+        else:
+            parts.append(header + txt[: remain - len(header)] + "\n...（该段原文过长，已截断）\n")
+            truncated = True
+            break
+    if len(parts) < len(prior):
+        truncated = True
+    return "".join(parts), truncated
+
+
+def _plan_segments(diff: str, limit: int) -> list[dict]:
+    """Pack pieces into segments; related pieces share a group so the later ones see earlier text.
+
+    Related = same file, or a removed/changed def whose name appears in the other's changed lines.
+    A group that does not fit one call keeps its earlier segments' raw diff as `prior`.
+    """
+    if len(diff) <= limit:
+        return [{"text": diff, "group": 0, "prior": []}]
+    pieces: list[str] = []
+    metas: list[dict] = []
+    for chunk in _split_diff(diff):
+        files, stems = _chunk_info(chunk)
+        parts = [chunk] if len(chunk) <= limit else _split_oversized(chunk, limit)
+        for p in parts:
+            pieces.append(p)
+            metas.append(_piece_meta(p, files, stems))
+    parent = list(range(len(pieces)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(len(pieces)):
+        for j in range(i + 1, len(pieces)):
+            if _related(metas[i], metas[j]):
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[rj] = ri
+    groups: dict[int, list[int]] = {}
+    for i in range(len(pieces)):
+        groups.setdefault(find(i), []).append(i)
+    segs: list[dict] = []
+    for gid, idxs in sorted(groups.items(), key=lambda kv: kv[1][0]):
+        packed: list[str] = []
+        cur = ""
+        for i in idxs:
+            p = pieces[i]
+            if cur and len(cur) + len(p) > limit:
+                packed.append(cur)
+                cur = ""
+            cur += p
+        if cur:
+            packed.append(cur)
+        for k, txt in enumerate(packed):
+            segs.append({"text": txt, "group": gid, "prior": packed[:k]})
+    return segs or [{"text": diff, "group": 0, "prior": []}]
 
 
 def _segment_brief(seg: str) -> dict:
     """Files touched and defs/classes removed in one segment, for cross-segment context."""
-    files: list[str] = []
+    meta = _piece_meta(seg)
     removed: list[str] = []
     for line in seg.splitlines():
-        if line.startswith("diff --git "):
-            parts = line.split()
-            if parts:
-                files.append(parts[-1].removeprefix("b/"))
-        elif line.startswith("-") and not line.startswith("---"):
+        if line.startswith("-") and not line.startswith("---"):
             m = _SYMBOL_DEF.match(line[1:].strip())
             if m:
                 removed.append(m.group(1))
-    return {"files": sorted(set(files)), "removed_symbols": sorted(set(removed))}
+    return {"files": sorted(meta["files"]), "removed_symbols": sorted(set(removed))}
 
 
 def _ask_overall(client, briefs: list[dict], body: str, note: str, tag: str, raw_dir: Path) -> dict:
@@ -249,9 +352,9 @@ def _ask_overall(client, briefs: list[dict], body: str, note: str, tag: str, raw
 
 def review_overall(
     client, applied_solutions: list[dict], diff: str, raw_dir: Path,
-    limit: int = _OVERALL_DIFF_LIMIT,
+    limit: int = _OVERALL_DIFF_LIMIT, related_budget: int = _RELATED_BUDGET,
 ) -> dict:
-    """Overall cross-change critic; long diffs are reviewed in complete segments.
+    """Overall cross-change critic; related changes share a segment, long ones see prior text.
 
     Only an explicit allow passes. A failed or incomplete review returns verdict
     `no_verdict` (never allow), so the caller reverts instead of keeping the change.
@@ -260,11 +363,11 @@ def review_overall(
         {k: s.get(k) for k in ("problem_id", "type", "change", "contract", "targets")}
         for s in applied_solutions
     ]
-    segments = _diff_segments(diff, max(1000, int(limit)))
+    segments = _plan_segments(diff, max(1000, int(limit)))
     total = len(segments)
     if total == 1:
         try:
-            out = _ask_overall(client, briefs, segments[0], "", "review-overall", raw_dir)
+            out = _ask_overall(client, briefs, segments[0]["text"], "", "review-overall", raw_dir)
         except v3util.StageError as exc:
             return {"verdict": "no_verdict", "reason": f"整体审查未完成（调用或校验失败）：{exc}",
                     "suggested_fix": "none", "skipped": False, "segments": 1, "done": 0}
@@ -281,15 +384,23 @@ def review_overall(
                 "\n前序各段改动摘要（改到的文件与被删除的函数/类，用来看跨段依赖或重复删除）：\n"
                 + json.dumps(seen, ensure_ascii=False)
             )
+        if seg["prior"]:
+            related, cut = _related_text(seg["prior"], max(0, int(related_budget)))
+            note += (
+                "\n本段与以下前序改动互相影响（改到同一文件或同一函数/类），请连同这些原文一起看，"
+                "判断是否互相抵消、重复删除、依赖已删代码：\n```diff\n" + related + "\n```"
+            )
+            if cut:
+                note += "\n（前序相关改动原文过长，超出部分已截断未展示。）"
         try:
-            out = _ask_overall(client, briefs, seg, note, f"review-overall-s{i}", raw_dir)
+            out = _ask_overall(client, briefs, seg["text"], note, f"review-overall-s{i}", raw_dir)
         except v3util.StageError as exc:
             return {"verdict": "no_verdict", "reason": f"整体审查第 {i}/{total} 段未完成：{exc}",
                     "suggested_fix": "none", "skipped": False, "segments": total, "done": done}
         if out["verdict"] == "reject":
             return {**out, "reason": f"第 {i}/{total} 段：{out['reason']}",
                     "skipped": False, "segments": total, "done": i}
-        seen.append({"segment": i, **_segment_brief(seg)})
+        seen.append({"segment": i, **_segment_brief(seg["text"])})
         done = i
     return {"verdict": "allow", "reason": f"总 diff 分 {total} 段审查，全部通过",
             "suggested_fix": "none", "skipped": False, "segments": total, "done": total}

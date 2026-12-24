@@ -95,3 +95,75 @@ def test_plain_imports_unchanged_and_dead_file_is_orphan():
     assert g.dynamic_refs == [] and g.dynamic_keep == set()
     idx = prep.build_index(sources, ["main.py"])
     assert idx["orphan_files"] == ["dead.py"]
+
+
+def test_multiline_call_with_constant_concat_resolves_across_dirs():
+    sources = {
+        "main.py": "from pkg.loader import go\n",
+        "pkg/loader.py": (
+            "import importlib\n\n"
+            "PREFIX = 'plugins'\n\n\n"
+            "def go():\n"
+            "    target = PREFIX + '.impl'\n"
+            "    return importlib.import_module(\n"
+            "        target,\n"
+            "    )\n"
+        ),
+        "pkg/helper.py": "def h():\n    return 0\n",
+        "plugins/impl.py": "def i():\n    return 1\n",
+        "plugins/other.py": "def o():\n    return 2\n",
+    }
+    g = graph.build(sources)
+    assert "plugins/impl.py" in g.dynamic_keep
+    assert "plugins" in g.dynamic_open_dirs
+    ref = next(r for r in g.dynamic_refs if r["path"] == "pkg/loader.py")
+    assert ref["resolved"] and ref["literals"] == ["plugins.impl"] and ref["line"] == 8
+    idx = prep.build_index(sources, ["main.py"])
+    assert "plugins/impl.py" not in idx["orphan_files"]
+    assert "plugins/other.py" not in idx["orphan_files"]  # same dir as a resolved target stays non-hard
+
+
+def test_fstring_with_literal_prefix_resolves_and_join_glob_resolves():
+    sources = {
+        "main.py": "from tools import load_all\nfrom loader import find_all\n",
+        "tools/__init__.py": (
+            "import importlib\n\n\n"
+            "def load_all(name):\n"
+            "    mod = f'tools.{name}'\n"
+            "    return importlib.import_module(mod)\n"
+        ),
+        "tools/bash.py": "def run():\n    return 1\n",
+        "loader.py": (
+            "import glob\nimport os\n\n\n"
+            "def find_all():\n"
+            "    return glob.glob(os.path.join('plugins', '*.py'))\n"
+        ),
+        "plugins/impl.py": "def i():\n    return 2\n",
+    }
+    g = graph.build(sources)
+    by_path = {r["path"]: r for r in g.dynamic_refs}
+    assert by_path["tools/__init__.py"]["resolved"]
+    assert "tools/bash.py" in by_path["tools/__init__.py"]["hits"]
+    assert by_path["loader.py"]["resolved"]
+    assert by_path["loader.py"]["hits"] == ["plugins/impl.py"]
+
+
+def test_unresolved_fstring_without_literal_prefix_stays_conservative():
+    sources = {
+        "main.py": "from dyn.runner import go\n",
+        "dyn/runner.py": (
+            "import importlib\n\n\n"
+            "def go(prefix, name):\n"
+            "    mod = f'{prefix}.{name}'\n"
+            "    return importlib.import_module(\n"
+            "        mod\n"
+            "    )\n"
+        ),
+        "dyn/x.py": "def x():\n    return 2\n",
+        "outside/y.py": "def y():\n    return 3\n",
+    }
+    g = graph.build(sources)
+    ref = next(r for r in g.dynamic_refs if r["path"] == "dyn/runner.py")
+    assert not ref["resolved"] and ref["hits"] == []
+    assert "dyn" in g.dynamic_open_dirs and "outside" not in g.dynamic_open_dirs
+    assert "outside/y.py" in prep.build_index(sources, ["main.py"])["orphan_files"]

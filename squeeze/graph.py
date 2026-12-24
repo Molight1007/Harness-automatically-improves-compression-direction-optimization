@@ -6,8 +6,9 @@ Two facts this module exists to prevent:
 Both were real mistakes in the autoCode cleanup (2.4% dead code, 848 lines of
 dynamically loaded tools nearly deleted).
 
-Dynamic loads are scanned in every program file, not only `__init__.py`: a site whose
-target cannot be pinned statically keeps its directory alive and out of hard evidence.
+Dynamic loads are found by AST in every program file (not by same-line regex):
+calls, f-strings and simple constant/join expressions resolve to files where possible;
+a site whose target is still unknown keeps its caller's directory alive and out of hard evidence.
 """
 
 from __future__ import annotations
@@ -19,8 +20,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Sequence
 
-_DYNAMIC_IMPORT = re.compile(r"import_module|__import__|glob\(")
-_LITERAL = re.compile(r"""['"]([^'"\n]{1,120})['"]""")
+_LOADERS = frozenset({"import_module", "__import__", "glob", "iglob", "rglob"})
+_WILDCARDS = "*?["
+_LITERALISH = re.compile(r"[\w]")
 
 
 @dataclass
@@ -47,7 +49,7 @@ def _literal_hits(literal: str, base_dir: str, sources: dict[str, str]) -> set[s
     s = literal.strip().replace("\\", "/")
     if not s:
         return set()
-    if any(ch in s for ch in "*?["):
+    if any(ch in s for ch in _WILDCARDS):
         pattern = s.rsplit("/", 1)[-1]
         d = base_dir
         if "/" in s:
@@ -73,21 +75,207 @@ def _literal_hits(literal: str, base_dir: str, sources: dict[str, str]) -> set[s
     return hits
 
 
-def _dynamic_sites(path: str, text: str, sources: dict[str, str]) -> list[dict]:
-    """Runtime-loading lines in one file plus the files their literals can reach."""
+def _pattern_hits(pattern: str, base_dir: str, sources: dict[str, str]) -> set[str]:
+    """Files a resolved string pattern can reach; `*` marks a part only known at runtime."""
+    s = pattern.strip().replace("\\", "/")
+    if not s:
+        return set()
+    if not any(ch in s for ch in _WILDCARDS):
+        return _literal_hits(s, base_dir, sources)
+    segs = s.split("/")
+    # A pattern whose first directory segment is pure wildcard (e.g. f"{d}/*.py") is too broad.
+    if len(segs) > 1 and not _LITERALISH.search(segs[0]):
+        return set()
+    if len(segs) == 1 and not s.endswith(".py") and not _LITERALISH.search(s):
+        return set()
+    if "/" in s or s.endswith(".py") or s.startswith("*."):
+        if "/" in s:
+            if s.startswith("/"):
+                target = posixpath.normpath(s).lstrip("/")
+            else:
+                joined = posixpath.join(base_dir, s) if base_dir else s
+                target = posixpath.normpath(joined)
+                if target.startswith("./"):
+                    target = target[2:]
+            return {p for p in sources if fnmatch.fnmatch(p, target)}
+        return {
+            p for p in sources
+            if _dirname(p) == base_dir and fnmatch.fnmatch(p.rsplit("/", 1)[-1], s)
+        }
+    m = s[:-3] if s.endswith(".py") else s
+    mpat = "/".join(x for x in m.replace(".", "/").split("/") if x)
+    return {
+        p for p in sources
+        if p.endswith(".py") and (
+            fnmatch.fnmatch(p[:-3], mpat) or fnmatch.fnmatch(p.rsplit("/", 1)[-1][:-3], mpat)
+        )
+    }
+
+
+def _string_pattern(node: ast.expr, env: dict[str, str]) -> str | None:
+    """Best-effort string pattern for an expression; None when it is not statically string-like.
+
+    Constant parts stay literal, runtime parts become `*`, so prefixes and suffixes still anchor.
+    """
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for v in node.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                parts.append(v.value)
+            elif isinstance(v, ast.FormattedValue) and v.format_spec is None:
+                sub = _string_pattern(v.value, env)
+                parts.append(sub if sub is not None else "*")
+            else:
+                parts.append("*")
+        return "".join(parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _string_pattern(node.left, env)
+        right = _string_pattern(node.right, env)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    if isinstance(node, ast.Call):
+        name = _loader_name(node.func)
+        if name == "join":
+            pats = [_string_pattern(a, env) for a in node.args]
+            if pats and all(p is not None for p in pats):
+                return "/".join(p for p in pats if p is not None)
+    return None
+
+
+def _loader_name(func: ast.expr) -> str:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return ""
+
+
+def _update_env(st: ast.stmt, env: dict[str, str]) -> None:
+    """Track simple string constants (`X = "s"`, `X = A + ".b"`); drop X when re-assigned unknown."""
+    if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+        name = st.targets[0].id
+        pat = _string_pattern(st.value, env)
+    elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+        name = st.target.id
+        pat = _string_pattern(st.value, env) if st.value is not None else None
+    else:
+        return
+    if pat is not None:
+        env[name] = pat
+    else:
+        env.pop(name, None)
+
+
+def _module_env(tree: ast.Module) -> dict[str, str]:
+    """Module-level string constants, including simple top-level if/try bodies."""
+    env: dict[str, str] = {}
+
+    def walk(stmts: list[ast.stmt]) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            _update_env(st, env)
+            walk(_stmt_children(st))
+
+    walk(tree.body)
+    return env
+
+
+def _stmt_exprs(st: ast.stmt) -> list[ast.expr]:
+    """Expressions evaluated by this statement itself (not by its nested statements)."""
+    if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return list(st.decorator_list) + list(st.args.defaults) + [d for d in st.args.kw_defaults if d]
+    if isinstance(st, ast.ClassDef):
+        return list(st.decorator_list) + list(st.bases)
+    if isinstance(st, ast.If):
+        return [st.test]
+    if isinstance(st, (ast.For, ast.AsyncFor)):
+        return [st.iter]
+    if isinstance(st, ast.While):
+        return [st.test]
+    if isinstance(st, (ast.With, ast.AsyncWith)):
+        return [it.context_expr for it in st.items]
+    if isinstance(st, ast.Return):
+        return [st.value] if st.value else []
+    if isinstance(st, ast.Assign):
+        return [st.value] + list(st.targets)
+    if isinstance(st, ast.AnnAssign):
+        return [st.value] if st.value else []
+    if isinstance(st, ast.Expr):
+        return [st.value]
+    if isinstance(st, ast.Raise):
+        return [st.exc] if st.exc else []
+    if isinstance(st, ast.Assert):
+        return [st.test]
+    return []
+
+
+def _stmt_children(st: ast.stmt) -> list[ast.stmt]:
+    kids: list[ast.stmt] = []
+    for name in ("body", "orelse", "finalbody"):
+        part = getattr(st, name, None)
+        if isinstance(part, list):
+            kids.extend(x for x in part if isinstance(x, ast.stmt))
+    handlers = getattr(st, "handlers", None)
+    if handlers:
+        for h in handlers:
+            kids.extend(h.body)
+    return kids
+
+
+def _record_site(call: ast.Call, env: dict[str, str], path: str, base_dir: str,
+                 sources: dict[str, str]) -> dict:
+    patterns: list[str] = []
+    for a in list(call.args) + [kw.value for kw in call.keywords]:
+        if isinstance(a, ast.Starred):
+            continue
+        p = _string_pattern(a, env)
+        if p is not None and p.strip():
+            patterns.append(p.strip().replace("\\", "/"))
+    hits: set[str] = set()
+    for p in patterns:
+        hits |= _pattern_hits(p, base_dir, sources)
+    return {
+        "path": path, "line": call.lineno, "literals": patterns,
+        "hits": sorted(hits), "resolved": bool(hits),
+    }
+
+
+def _dynamic_sites(path: str, text: str, sources: dict[str, str],
+                   tree: ast.Module | None = None) -> list[dict]:
+    """Runtime-loading call sites in one file plus the files their arguments can reach."""
+    try:
+        tree = tree if tree is not None else ast.parse(text)
+    except SyntaxError:
+        return []
     out: list[dict] = []
     base_dir = _dirname(path)
-    for lineno, line in enumerate(text.splitlines(), 1):
-        if line.lstrip().startswith("#") or not _DYNAMIC_IMPORT.search(line):
-            continue
-        literals = _LITERAL.findall(line)
-        hits: set[str] = set()
-        for lit in literals:
-            hits |= _literal_hits(lit, base_dir, sources)
-        out.append({
-            "path": path, "line": lineno, "literals": literals,
-            "hits": sorted(hits), "resolved": bool(hits),
-        })
+
+    def visit_expr(expr: ast.expr, env: dict[str, str]) -> None:
+        for node in ast.walk(expr):
+            if isinstance(node, ast.Call) and _loader_name(node.func) in _LOADERS:
+                out.append(_record_site(node, env, path, base_dir, sources))
+
+    def collect(stmts: list[ast.stmt], env: dict[str, str]) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defaults = _stmt_exprs(st)
+                for expr in defaults:
+                    visit_expr(expr, env)
+                collect(st.body, dict(env))
+                continue
+            for expr in _stmt_exprs(st):
+                visit_expr(expr, env)
+            _update_env(st, env)
+            collect(_stmt_children(st), env)
+
+    collect(tree.body, dict(_module_env(tree)))
+    out.sort(key=lambda r: r["line"])
     return out
 
 
@@ -136,7 +324,7 @@ def build(sources: dict[str, str]) -> Graph:
             unresolved.append((path, "<syntax-error>"))
             continue
         dirname = _dirname(path)
-        sites = _dynamic_sites(path, text, sources)
+        sites = _dynamic_sites(path, text, sources, tree)
         for site in sites:
             if site["hits"]:
                 dynamic_keep.update(site["hits"])
