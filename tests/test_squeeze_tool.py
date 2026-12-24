@@ -918,6 +918,60 @@ def test_impl_build_s1_useless_card_gets_disposition(tmp_path):
     assert out["function_scores"]["F1"]["impl_score"] == 5
 
 
+def test_solve_gain_kind_requires_positive_estimate_except_none():
+    v = solve._batch_validate({"I1": {"kind": "inefficiency"}})
+    base = {
+        "problem_id": "I1", "type": "rewrite",
+        "targets": [{"path": "a.py", "symbol": "f", "start": 1, "end": 2}],
+        "change": "c", "contract": "same", "why_it_works": "w", "generalization": "g",
+    }
+    def check(ge):
+        return v({"solutions": [dict(base, gain_est=ge)], "design_flaws": []})
+    ok = {"gain_kind": "resource", "k_save": 0, "t_save_frac": 0.0, "l_save_frac": 0.002}
+    assert check(ok) == []
+    assert any("正收益" in e for e in check({"gain_kind": "resource", "k_save": 0, "t_save_frac": 0, "l_save_frac": 0}))
+    assert any("必须为 0" in e for e in check({"gain_kind": "none", "k_save": 2, "t_save_frac": 0, "l_save_frac": 0}))
+    assert any("gain_kind" in e for e in check({"gain_kind": "vibes", "l_save_frac": 0.01}))
+    assert any("折算" in e for e in check({"gain_kind": "resource", "k_save": 3, "t_save_frac": 0, "l_save_frac": 0}))
+    assert check({"k_save": 0, "t_save_frac": 0, "l_save_frac": 0}) == []
+    ng = solve._norm_gain({"gain_kind": "memory", "l_save_frac": 0.002})
+    assert ng["gain_kind"] == "resource" and ng["l_save_frac"] == 0.002
+
+
+def test_impl_skips_s2_finding_covered_by_s1_useless_item(tmp_path):
+    sources = {"a.py": "def f():\n    x = 1\n    y = 2\n    return x + y\n\n\ndef g():\n    return 1\n"}
+    audit_data = {
+        "functions": [{
+            "id": "F1", "name": "f", "purpose": "p", "contract": "c", "call_path": "a.py:1",
+            "where": ["a.py:1-4"], "status": "active", "verdict": "active",
+        }],
+        "useless": [{
+            "id": "U1", "name": "f", "where": "a.py:1-4", "contract": "c",
+            "verdict": "unwired", "replaced_by": "none", "evidence": "a.py:1",
+        }],
+    }
+    reply = json.dumps({
+        "implementations": [{
+            "function_id": "F1", "logic": "l", "contract_check": "c", "impl_score": 6,
+            "score_basis": "a.py:1 简单函数", "llm_calls": [],
+            "disposition": "delete", "disposition_basis": "a.py:1 无调用",
+        }],
+        "inefficiencies": [
+            {"kind": "noop", "severity": "medium", "where": "a.py:2-3",
+             "what": "重复赋值", "why": "结果未用", "better": "删除", "gain": "unknown"},
+            {"kind": "costly", "severity": "medium", "where": "a.py:7-8",
+             "what": "每次重算", "why": "可缓存", "better": "缓存", "gain": "unknown"},
+        ],
+    }, ensure_ascii=False)
+    client = _SeqClient([reply])
+    out = impl.build(client, audit_data, sources, tmp_path, harness_map={"workflow": []})
+    assert [it["where"] for it in out["inefficiencies"]] == ["a.py:7-8"]
+    assert out["inefficiencies"][0]["id"] == "I1"
+    skipped = out["skipped_s1_overlap"]
+    assert len(skipped) == 1 and skipped[0]["where"] == "a.py:2-3" and skipped[0]["covered_by"] == "U1"
+    assert "a.py:2-3" in impl.markdown(out) and "U1" in impl.markdown(out)
+
+
 def test_solve_disposition_forces_solution_type():
     v = solve._batch_validate({"U1": {"kind": "useless_function", "disposition": "rewrite"}})
     sol = {

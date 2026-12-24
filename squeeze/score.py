@@ -357,10 +357,10 @@ def build_priority(
 
     Delete: weight 1, benefit = program-measured K share. Rewrite: weight = 1 + 0.5*(10-score)/10
     from S2 impl_score (unscored = 1); benefit = measured waste_frac, else max of the issue's own
-    gain t/l share and k_save/k_base, else block share split, floored by 0.01*(10-score)/10.
-    S1 useless cards whose S2 disposition is rewrite move to the modify queue.
-    score = tau * confidence * benefit * weight / (1 + rho). alpha/goal/costs kept for API.
-    Issues inside protected/excluded blocks or outside every block are listed in excluded_issues.
+    gain t/l share and k_save/k_base (resource-equivalent estimates are labelled llm_resource),
+    else block share split, floored by 0.01*(10-score)/10. S1 useless cards whose S2 disposition
+    is rewrite move to the modify queue. Issues inside protected blocks or outside every block
+    are listed in excluded_issues. score = tau * confidence * benefit * weight / (1 + rho).
     """
     goal = str(goal or "mix").lower()
     goal = goal if goal in GOALS else "mix"
@@ -478,7 +478,10 @@ def build_priority(
                 k_share = max(0.0, float(g.get("k_save") or 0.0)) / k_base if k_base > 0 else 0.0
                 if share > 0 or k_share > 0:
                     benefit = _clip(max(share, k_share) / div)
-                    benefit_source = "llm_est" if share >= k_share else "llm_k"
+                    if str(g.get("gain_kind") or "") == "resource":
+                        benefit_source = "llm_resource"
+                    else:
+                        benefit_source = "llm_est" if share >= k_share else "llm_k"
                 floor = _score_floor(impl_score)
                 if floor > benefit:
                     benefit = _clip(floor)
@@ -545,7 +548,7 @@ def build_priority(
         b["rank"] = i
 
     measured_t = any(x["benefit_source"] == "measured_waste" for x in issues)
-    gain_t = any(x["benefit_source"] == "llm_est" for x in issues)
+    gain_t = any(x["benefit_source"] in ("llm_est", "llm_k", "llm_resource") for x in issues)
     modes = {
         "k": "program_measured" if any(x["k_measured"] for x in issues) else "unmeasured",
         "tokens": "metrics" if measured_t else ("gain_est" if gain_t else "missing"),
@@ -561,7 +564,7 @@ def build_priority(
         "risk_weights": RISK_WEIGHTS,
         "normalization": modes,
         "queue_policy": "排序：删除队列在前、改写队列在后（队列内按分数）；应用：改写先于删除（先替换后删除）",
-        "notes": "只排有 S1/S2 证据的问题；无证据块列 unassessed，不用块大小兜底；删除队权重恒 1、收益=程序按 where 行区间实测的 K 占比；改写队权重=1+0.5*(10-impl_score)/10（S2 实现质量分，无分=1），收益=实测 waste_frac 优先，其次方案按问题 id 的 gain：t/l 节省占比与 k_save/基线K 取大者（来源 llm_est / llm_k；无单条时按同块改写均摊），无实测/估计时用评分补底 0.01*(10-impl_score)/10（来源 llm_score_floor；无评分仍 0）；S1 判无用但 S2 disposition=rewrite 的卡转入改写队；score=tau*confidence*benefit*impl_weight/(1+rho)",
+        "notes": "只排有 S1/S2 证据的问题；无证据块列 unassessed，不用块大小兜底；删除队权重恒 1、收益=程序按 where 行区间实测的 K 占比；改写队权重=1+0.5*(10-impl_score)/10（S2 实现质量分，无分=1），收益=实测 waste_frac 优先，其次方案按问题 id 的 gain：t/l 节省占比与 k_save/基线K 取大者（来源 llm_est / llm_k；gain_kind=resource 的等效折算记 llm_resource；无单条时按同块改写均摊），无实测/估计时用评分补底 0.01*(10-impl_score)/10（来源 llm_score_floor；无评分仍 0）；S1 判无用但 S2 disposition=rewrite 的卡转入改写队；score=tau*confidence*benefit*impl_weight/(1+rho)",
     }
     ranking = [[x["issue_id"], x["queue"], x["score"], x["rank"], x["apply_order"]] for x in issues]
     freeze_src = json.dumps(
@@ -575,7 +578,7 @@ def build_priority(
         x.pop("_arrival", None)
     return {
         "schema": "priority_v5",
-        "formula": "issue-level: score = tau * confidence * benefit * impl_weight / (1+rho); deletes: impl_weight=1, benefit=program-measured K share; rewrites: impl_weight=1+0.5*(10-impl_score)/10, benefit=measured waste_frac or max(llm gain max(t/l share, k_save/k_base), 0.01*(10-impl_score)/10); no-evidence blocks unassessed",
+        "formula": "issue-level: score = tau * confidence * benefit * impl_weight / (1+rho); deletes: impl_weight=1, benefit=program-measured K share; rewrites: impl_weight=1+0.5*(10-impl_score)/10, benefit=measured waste_frac or max(llm gain max(t/l share, k_save/k_base) [resource-equivalent labelled llm_resource], 0.01*(10-impl_score)/10); no-evidence blocks unassessed",
         "harness": {
             "map_hash": map_data.get("map_hash", ""),
             "k_before": map_data.get("audit", {}).get("k_total", 0),

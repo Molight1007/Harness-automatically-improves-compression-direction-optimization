@@ -138,6 +138,9 @@ def test_gain_estimates_have_per_issue_entries():
         {"problem_id": "I1", "type": "rewrite",
          "targets": [{"path": "coding_agent.py", "symbol": "loop", "start": 5, "end": 10}],
          "gain_est": {"k_save": 4, "t_save_frac": 0.05, "l_save_frac": 0.0, "basis": "少重试"}},
+        {"problem_id": "I3", "type": "rewrite",
+         "targets": [{"path": "coding_agent.py", "symbol": "loop", "start": 5, "end": 10}],
+         "gain_est": {"gain_kind": "resource", "k_save": 0, "t_save_frac": 0.0, "l_save_frac": 0.002}},
         {"problem_id": "I2", "type": "rewrite",
          "targets": [{"path": "coding_agent.py", "symbol": "loop", "start": 5, "end": 10}],
          "gain_est": None},
@@ -145,4 +148,5 @@ def test_gain_estimates_have_per_issue_entries():
     gains = budget.gains_from_solutions(m, sols)
     assert abs(gains["I1"]["t_save_frac"] - 0.05) < 1e-9 and gains["I1"]["source"] == "llm_est"
     assert gains["I2"]["t_save_frac"] == 0.0 and gains["I2"]["l_save_frac"] == 0.0
+    assert gains["I3"]["gain_kind"] == "resource" and gains["I3"]["l_save_frac"] == 0.002
     assert abs(gains["B03"]["t_save_frac"] - 0.05) < 1e-9

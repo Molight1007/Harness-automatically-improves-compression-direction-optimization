@@ -68,6 +68,17 @@ _KIND_ALIASES = {
 }
 
 
+def _span_owner(where: str, spans: dict[str, list[tuple[int, int, str]]]) -> str:
+    """S1 useless id whose line span fully covers `where` in the same file, or empty."""
+    path, a, b = parse_loc(where)
+    if not path or a <= 0:
+        return ""
+    for s, e, uid in spans.get(path, []):
+        if a >= s and b <= e:
+            return uid
+    return ""
+
+
 def _norm_kind(value) -> str:
     s = str(value or "").strip().lower()
     if s in _KIND_ALIASES:
@@ -651,12 +662,19 @@ def build(
         except StageError:
             pass
 
+    useless_spans: dict[str, list[tuple[int, int, str]]] = {}
+    for u in useless_list:
+        for loc in loc_list(u.get("where")):
+            p, a, b = parse_loc(loc)
+            if p and a > 0:
+                useless_spans.setdefault(p, []).append((a, max(a, b), str(u.get("id") or "")))
     reported_pairs = {
         (it.get("where"), it.get("what"))
         for it in ineffs if it.get("source") != "workflow"
     }
     seen_keys: set[tuple[str, str, str]] = set()
     normalized: list[dict] = []
+    skipped_overlap: list[dict] = []
     for it in ineffs:
         if it.get("source") == "workflow" and (it.get("where"), it.get("what")) in reported_pairs:
             continue
@@ -664,6 +682,10 @@ def build(
         if key in seen_keys:
             continue
         seen_keys.add(key)
+        owner = _span_owner(str(it.get("where") or ""), useless_spans)
+        if owner:
+            skipped_overlap.append({**it, "covered_by": owner})
+            continue
         item = dict(it)
         item["severity"] = _norm_severity(item.get("severity"), "medium")
         item["id"] = f"I{len(normalized) + 1}"
@@ -694,6 +716,8 @@ def build(
     if dropped:
         out["dropped_findings"] = dropped
         out["drop_note"] = drop_note
+    if skipped_overlap:
+        out["skipped_s1_overlap"] = skipped_overlap
     return out
 
 
@@ -749,4 +773,11 @@ def markdown(data: dict) -> str:
         lines.append(f"  - 为什么不改变结果：{it.get('why', '')}")
         lines.append(f"  - 更好的方案：{it.get('better', '')}")
         lines.append(f"  - 预计收益：{it.get('gain', 'unknown')}")
+    skipped = data.get("skipped_s1_overlap") or []
+    if skipped:
+        lines += ["", "## 已被 S1 无用功能覆盖、不重复报告的条目", ""]
+        for it in skipped:
+            lines.append(
+                f"- {it.get('covered_by')} 已覆盖 `{it.get('where', '')}`：{str(it.get('what') or '')[:100]}"
+            )
     return "\n".join(lines) + "\n"

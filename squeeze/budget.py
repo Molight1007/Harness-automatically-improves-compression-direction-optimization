@@ -70,6 +70,7 @@ def gains_from_solutions(map_data: dict, solutions: list[dict]) -> dict[str, dic
             "k_save": int(g.get("k_save") or 0),
             "t_save_frac": max(-1.0, min(1.0, float(g.get("t_save_frac") or 0))),
             "l_save_frac": max(-1.0, min(1.0, float(g.get("l_save_frac") or 0))),
+            "gain_kind": str(g.get("gain_kind") or ""),
             "basis": str(g.get("basis") or "")[:400],
             "source": "llm_est",
         }

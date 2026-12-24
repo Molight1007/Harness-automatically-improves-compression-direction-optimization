@@ -284,6 +284,23 @@ def test_issues_in_protected_blocks_or_unmapped_are_excluded_not_scored(tmp_path
     assert "未参与排序的问题" in md and "U1" in md and "I2" in md
 
 
+def test_resource_gain_uses_equivalent_time_share_and_labels_it(tmp_path):
+    findings = {"inefficiencies": [
+        {"id": "I1", "kind": "costly", "where": "tools/t.py:10-20", "what": "x", "why": "y"},
+    ]}
+    est = score.build_priority(
+        _map(), root=_root(tmp_path), findings=findings,
+        gains={"I1": {"gain_kind": "resource", "k_save": 0, "t_save_frac": 0.0, "l_save_frac": 0.004}},
+    )
+    x = est["issues"][0]
+    assert abs(x["benefit"] - 0.004) < 1e-6 and x["benefit_source"] == "llm_resource"
+    plain = score.build_priority(
+        _map(), root=_root(tmp_path / "plain"), findings=findings,
+        gains={"I1": {"k_save": 0, "t_save_frac": 0.0, "l_save_frac": 0.004}},
+    )
+    assert plain["issues"][0]["benefit_source"] == "llm_est"
+
+
 def test_rewrite_weight_and_floor_follow_impl_score_but_delete_stays_one(tmp_path):
     findings = {
         "function_scores": {

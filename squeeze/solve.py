@@ -28,6 +28,27 @@ _TYPE_ALIASES = {
     "tool_or_flow": "tool_or_flow", "tool": "tool_or_flow", "flow": "tool_or_flow",
     "工具": "tool_or_flow", "流程": "tool_or_flow",
 }
+_GAIN_KINDS = {"code", "token", "time", "resource", "none"}
+_GAIN_KIND_ALIASES = {
+    "code": "code", "line": "code", "lines": "code", "代码": "code", "行数": "code",
+    "token": "token", "tokens": "token", "tok": "token", "上下文": "token",
+    "time": "time", "latency": "time", "cpu": "time", "wall": "time", "时间": "time",
+    "resource": "resource", "memory": "resource", "mem": "resource", "io": "resource",
+    "process": "resource", "resource_save": "resource", "资源": "resource", "内存": "resource",
+    "none": "none", "na": "none", "无": "none", "未知": "none",
+}
+
+
+def _norm_gain_kind(value) -> str:
+    s = str(value or "").strip().lower()
+    if s in _GAIN_KINDS:
+        return s
+    if s in _GAIN_KIND_ALIASES:
+        return _GAIN_KIND_ALIASES[s]
+    for key, val in _GAIN_KIND_ALIASES.items():
+        if key and key in s:
+            return val
+    return ""
 
 
 def _norm_sol_type(value) -> str:
@@ -55,11 +76,11 @@ _SYSTEM = """你在为一个 Python 项目出修改方案。下面给出全部�
 - type 须与问题类型对应：无用功能（useless_function）只能 delete|rewrite；若问题带 disposition（delete 或 rewrite，表示已判该功能的实现该删还是该改），方案 type 须与它一致；低价值（low_value）只能 delete|rewrite|merge（按其 action 建议优先）；空耗或浪费（inefficiency）只能 rewrite|merge|tool_or_flow；判定恒真或结果无关（noop）只能 delete|rewrite。
 - 删除仍被调用的代码时，把调用点一并列入 targets（先替换、后删除）。
 - 新实现取代旧实现时在原位替换，不并存两套等价实现。
-- 每个 solution 额外给 gain_est：预计净省代码行 k_save（正数=代码变少；删除填删掉的行数，改写变短填正数、变长填负数）、每任务 token 节省比例 t_save_frac（−1 到 1；负数表示更费）、每任务时间节省比例 l_save_frac（−1 到 1；负数表示更慢）、一句话依据 basis。没有把握就填保守值，不涉及就填 0；这只是预测，会单独标记 llm_est。
+- 每个 solution 额外给 gain_est：gain_kind 必填（code | token | time | resource | none），再填 k_save（预计净省代码行，正数=代码变少；改写变短填正数、变长填负数）、t_save_frac（每任务 token 节省比例，−1 到 1；负数表示更费）、l_save_frac（每任务时间节省比例，−1 到 1；负数表示更慢）、basis（一句话说明怎么估的）。按改动实际省下的东西选 gain_kind：少代码行→code；少发请求或少传上下文→token；少等待或少计算→time；省内存、少复制、少读写磁盘、少起子进程、少重复初始化等折算不成前三样的→resource；确实只有可读性或正确性、没有任何可测节省→none。除 none 外必须给出正数估计：resource 类要折算成等效的 l_save_frac 或 t_save_frac（例如“每轮少一次全量字符串构造，约占单步 CPU 的 0.2%，填 0.002”），不能因为“不是行/token/时间”就填 0；估计可以保守，但不能用 0 代替没把握。
 - 新工具放 tools/<name>.py，提供 tool_info()（返回含 name/description/input_schema 的 dict）和 tool_function(...)；tools/__init__.py 自动发现模块，不要改注册表；不引入新依赖。
 - 不得改变计算与判定的结果，不得减少对外返回的信息。
 只输出 JSON：
-{"solutions":[{"problem_id":"U1","type":"delete","targets":[{"path":"path.py","symbol":"fn","start":70,"end":98}],"change":"...","contract":"...","why_it_works":"...","generalization":"...","risk":"...","revert_if":"...","gain_est":{"k_save":28,"t_save_frac":0.0,"l_save_frac":0.0,"basis":"该函数零调用，删除不影响执行"}}],
+{"solutions":[{"problem_id":"U1","type":"delete","targets":[{"path":"path.py","symbol":"fn","start":70,"end":98}],"change":"...","contract":"...","why_it_works":"...","generalization":"...","risk":"...","revert_if":"...","gain_est":{"gain_kind":"code","k_save":28,"t_save_frac":0.0,"l_save_frac":0.0,"basis":"该函数零调用，删除不影响执行"}}],
  "design_flaws":[{"problem_id":"I7","where":"path.py:120","symptom":"...","root_cause":"...","consequence":"...","evidence":"path.py:120","suggestion":"...","why_not_auto":"..."}]}
 """ + "\n" + REVIEW_METHOD
 
@@ -208,17 +229,27 @@ def _normalize_solution(s: dict) -> dict:
 def _norm_gain(g) -> dict | None:
     """Normalize optional LLM gain estimate; missing fields are 0; fractions clamp to [-1, 1].
 
-    Negative t_save_frac/l_save_frac mean the rewrite costs more token/time (negative gain).
+    gain_kind is kept as declared or derived (code/token/time/resource/none); negative
+    t_save_frac/l_save_frac mean the rewrite costs more token/time (negative gain).
     """
     if not isinstance(g, dict):
         return None
-    out = {"k_save": as_int(g.get("k_save"), 0), "t_save_frac": 0.0, "l_save_frac": 0.0,
-           "basis": str(g.get("basis") or "").strip(), "source": "llm_est"}
+    out = {"gain_kind": "", "k_save": as_int(g.get("k_save"), 0), "t_save_frac": 0.0,
+           "l_save_frac": 0.0, "basis": str(g.get("basis") or "").strip(), "source": "llm_est"}
     for key in ("t_save_frac", "l_save_frac"):
         try:
             out[key] = max(-1.0, min(1.0, float(g.get(key) or 0)))
         except (TypeError, ValueError):
             out[key] = 0.0
+    kind = _norm_gain_kind(g.get("gain_kind"))
+    if not kind:
+        if out["k_save"] > 0:
+            kind = "code"
+        elif max(out["t_save_frac"], out["l_save_frac"]) > 0:
+            kind = "time" if out["l_save_frac"] >= out["t_save_frac"] else "token"
+        else:
+            kind = "none"
+    out["gain_kind"] = kind
     return out
 
 
@@ -312,6 +343,31 @@ def _batch_validate(allowed, convert_flaws: bool = False):
                                 continue
                             if not -1.0 <= fv <= 1.0:
                                 errs.append(f"solutions[{i}].gain_est.{fk} 必须在 -1 到 1 之间")
+                    gk_declared = str(ge.get("gain_kind") or "").strip()
+                    if gk_declared and not _norm_gain_kind(gk_declared):
+                        errs.append(
+                            f"solutions[{i}].gain_est.gain_kind 必须是 code|token|time|resource|none"
+                        )
+                    else:
+                        ng = _norm_gain(ge)
+                        positive = (
+                            ng["k_save"] > 0 or ng["t_save_frac"] > 0 or ng["l_save_frac"] > 0
+                        )
+                        if ng["gain_kind"] == "none" and positive:
+                            errs.append(
+                                f"solutions[{i}].gain_est: gain_kind=none 时收益数字必须为 0"
+                            )
+                        elif ng["gain_kind"] != "none" and not positive:
+                            errs.append(
+                                f"solutions[{i}].gain_est: gain_kind={ng['gain_kind']} 时必须给出正收益，"
+                                "确无收益请填 none"
+                            )
+                        elif ng["gain_kind"] == "resource" and max(
+                            ng["t_save_frac"], ng["l_save_frac"]
+                        ) <= 0:
+                            errs.append(
+                                f"solutions[{i}].gain_est: resource 类须折算成等效的 t_save_frac 或 l_save_frac"
+                            )
         for i, f in enumerate(flaws):
             if not isinstance(f, dict):
                 errs.append(f"design_flaws[{i}] 不是对象")
@@ -548,7 +604,7 @@ def solutions_markdown(data: dict) -> str:
         ge = s.get("gain_est")
         if isinstance(ge, dict):
             lines.append(
-                f"- 收益估计（llm_est）：净省代码 {ge.get('k_save', 0)} 行，"
+                f"- 收益估计（{ge.get('gain_kind') or 'llm_est'}）：净省代码 {ge.get('k_save', 0)} 行，"
                 f"token 节省 {float(ge.get('t_save_frac') or 0):+.0%}，"
                 f"时间节省 {float(ge.get('l_save_frac') or 0):+.0%}"
                 + (f"（{ge.get('basis', '')}）" if ge.get("basis") else "")
