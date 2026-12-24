@@ -3,8 +3,11 @@
 Per function: describe the logic, verify the contract, list model calls and input sizes,
 and report waste/duplicate/costly execution (with caller snippets). After all functions,
 one cross-function pass walks the S0 workflow and reports inter-step waste. Oversized files
-are split on line boundaries. Every active function must produce an implementation note
-(one follow-up ask; still missing is recorded as uncovered). Anchors: squeeze-v3-design.md §3.3.
+are split on line boundaries. Every function card gets an impl_score (S1-flagged cards also get a card-level disposition:
+delete = whole card dead, rewrite = card keeps used parts); uncovered cards are recorded, not
+dropped silently. Findings over the cap are grouped by root cause and the program keeps
+representatives ranked by severity/gain (not model order); unkept findings are reported, not
+lost. Anchors: squeeze-v3-design.md §3.3.
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ _SYSTEM = """你在检查一个 Python 项目的某个功能：先给这个功�
    - prompt_notes：源码里 prompts/ 下文本的用途、规模与重复情况。
    - tool_notes：tools/ 下模块对外暴露的接口定义规模与用途。
    - 功能卡带 s1_verdict（S1 已判为 superseded / unwired / low_value）时必须再给：
-       disposition：delete（该实现无独立作用、已被取代、未接线且无复用价值，应删除）或 rewrite（功能本身仍有价值或可复用，只是实现有错、空耗或与职责不符，应改写）；
+       disposition：对整张功能卡的处置——delete（整卡无独立作用、已被取代、未接线且无复用价值，应整体删除）或 rewrite（卡片仍有部分在用或有复用价值，整卡保留并清理/改写；卡内 S1 指出的无用子函数由后续按条目单独处理，不在本字段范围）；
        disposition_basis：1–2 句理由并带位置；拿不准时选 delete。
 2. inefficiencies（空耗与浪费；没有就空数组）
    只收这四类，且必须在给定源码里有位置：
@@ -199,48 +202,84 @@ def _validate_workflow(data: dict, sources: dict[str, str]) -> list[str]:
 _CONSOLIDATE_SYSTEM = """下面是检查同一个项目各功能后得到的全部问题（编号 I*，共 __N__ 条）。请按「同一根因」把它们归并成若干组：
 - 同一类问题被不同功能重复报出时，必须并入同一组，只保留描述最清楚、影响最大的一条作为代表。
 - 每组给：pattern（一句话概括这类问题）、ids（属于该组的全部编号，必须覆盖全部输入编号，每个编号只出现一次）、keep_ids（组内代表，通常 1 条；影响特别大的组可给 2 条，第一项首选）。
-- 组按影响从大到小排序，最多 __MAX__ 组。不要丢掉任何编号。
+- 组内只放同一根因；组数尽量不超过 __MAX__（超过时程序按严重度与收益保留前 __MAX__ 组，不按模型排序）。不要丢掉任何编号。
 只输出 JSON：{"groups":[{"pattern":"...","ids":["I1","I5"],"keep_ids":["I5"]}],"drop_note":"一句话说明分组口径"}"""
 
+_SEVERITY_RANK = {"high": 3, "medium": 2, "low": 1}
+_GAIN_UNKNOWN = {"", "unknown", "未知", "无", "n/a", "-"}
 
-def select_groups(groups: list[dict], allowed: set[str], max_keep: int) -> tuple[list[str], list[str]]:
-    """Pick kept ids from model-assigned groups: every group gets a representative while budget allows."""
-    clean: list[tuple[list[str], list[str]]] = []
+
+def _finding_priority(findings: list[dict] | None) -> dict[str, tuple]:
+    """id -> (severity rank, gain-known flag, -input index) for program-side retention priority."""
+    prio: dict[str, tuple] = {}
+    for i, it in enumerate(findings or []):
+        if not isinstance(it, dict) or not it.get("id"):
+            continue
+        sev = _SEVERITY_RANK.get(str(it.get("severity") or "").lower(), 2)
+        gain_known = 0 if str(it.get("gain") or "").strip().lower() in _GAIN_UNKNOWN else 1
+        prio[str(it["id"])] = (sev, gain_known, -i)
+    return prio
+
+
+def select_groups(
+    groups: list[dict], allowed: set[str], max_keep: int, findings: list[dict] | None = None
+) -> tuple[list[str], list[str]]:
+    """Pick kept ids from model-assigned groups, up to max_keep.
+
+    With findings: each group's representative is its highest (severity, gain-known) member and
+    groups get budget in that priority order, not model order. Without findings: model keep_ids
+    first and group order (legacy).
+    """
+    prio = _finding_priority(findings)
+    clean: list[tuple[list[str], list[str], tuple]] = []
     for g in groups:
+        if not isinstance(g, dict):
+            continue
         ids = [str(x) for x in (g.get("ids") or []) if str(x) in allowed]
         if not ids:
             continue
         reps = [str(x) for x in (g.get("keep_ids") or []) if str(x) in ids]
         if not reps:
             reps = ids[:1]
-        clean.append((ids, reps))
+        if prio:
+            best = max(ids, key=lambda x: prio.get(x, (0, 0, 0)))
+            reps = [best] + [x for x in reps if x != best]
+            gprio = prio.get(best, (0, 0, 0))
+        else:
+            gprio = (0, 0, 0)
+        clean.append((ids, reps, gprio))
+    order = sorted(range(len(clean)), key=lambda i: clean[i][2], reverse=True)
     keep: list[str] = []
     seen: set[str] = set()
     notes: list[str] = []
-    for _ids, reps in clean:
+    for i in order:
         if len(keep) >= max_keep:
-            notes.append(f"分组数 {len(clean)} 超过上限 {max_keep}，后 {len(clean) - len(keep)} 组未留代表")
             break
-        if reps[0] not in seen:
-            keep.append(reps[0])
-            seen.add(reps[0])
-    for _ids, reps in clean:
-        for x in reps[1:]:
+        x = clean[i][1][0]
+        if x not in seen:
+            keep.append(x)
+            seen.add(x)
+    for i in order:
+        for x in clean[i][1][1:]:
             if len(keep) >= max_keep:
                 break
             if x not in seen:
                 keep.append(x)
                 seen.add(x)
+    left = sum(1 for ids, _reps, _g in clean if not any(x in seen for x in ids))
+    if left:
+        how = "按严重度/收益优先" if prio else ""
+        notes.append(f"分组数 {len(clean)} 超过上限 {max_keep}，{how}保留代表，{left} 组未留代表")
     return keep, notes
 
 
 def consolidate(
     client: llm.Client, findings: list[dict], raw_dir: Path, max_keep: int = 20
 ) -> tuple[list[str], str]:
-    """Group findings by pattern via the model; program keeps one representative per group (<= max_keep)."""
+    """Group findings by pattern via the model; program keeps per-group reps ranked by severity."""
     compact = [
         {k: it.get(k) for k in (
-            "id", "function_id", "kind", "where", "what", "why", "better", "gain",
+            "id", "function_id", "kind", "severity", "where", "what", "why", "better", "gain",
         )}
         for it in findings
     ]
@@ -248,7 +287,7 @@ def consolidate(
     system = _CONSOLIDATE_SYSTEM.replace("__MAX__", str(max_keep)).replace("__N__", str(len(findings)))
     user = (
         "全部问题（JSON）：\n" + json.dumps(compact, ensure_ascii=False, indent=1)
-        + f"\n\n请把全部 {len(findings)} 条归并为不超过 {max_keep} 组，并覆盖所有编号。"
+        + f"\n\n请把全部 {len(findings)} 条按同一根因归并（组数尽量不超过 {max_keep}），并覆盖所有编号。"
     )
 
     def validate(data: dict) -> list[str]:
@@ -258,8 +297,6 @@ def consolidate(
         groups = data.get("groups")
         if not isinstance(groups, list) or not groups:
             return ["groups 必须是非空数组"]
-        if len(groups) > max_keep:
-            errs.append(f"组数 {len(groups)} 超过上限 {max_keep}")
         seen: set[str] = set()
         for i, g in enumerate(groups):
             if not isinstance(g, dict):
@@ -293,7 +330,7 @@ def consolidate(
         client, system, user, tag="consolidate", raw_dir=raw_dir, stage="s2",
         validate=validate, max_tokens=12000,
     )
-    keep, notes = select_groups(data.get("groups", []), allowed, max_keep)
+    keep, notes = select_groups(data.get("groups", []), allowed, max_keep, findings=findings)
     note = str(data.get("drop_note") or "").strip()
     if notes:
         note = (note + "；" if note else "") + "；".join(notes)
@@ -700,7 +737,11 @@ def build(
             keep_ids = [it["id"] for it in normalized[:max_findings]]
             drop_note = f"分组调用失败，按原始顺序保留前 {len(keep_ids)} 条（{exc}）"
         by_id = {it["id"]: it for it in normalized}
-        dropped = [by_id[it["id"]] for it in normalized if it["id"] not in set(keep_ids)]
+        kept_set = set(keep_ids)
+        dropped = [
+            {**by_id[it["id"]], "orig_id": it["id"]}
+            for it in normalized if it["id"] not in kept_set
+        ]
         selected = [by_id[i] for i in keep_ids if i in by_id]
         for i, item in enumerate(selected, 1):
             item["id"] = f"I{i}"
@@ -773,6 +814,16 @@ def markdown(data: dict) -> str:
         lines.append(f"  - 为什么不改变结果：{it.get('why', '')}")
         lines.append(f"  - 更好的方案：{it.get('better', '')}")
         lines.append(f"  - 预计收益：{it.get('gain', 'unknown')}")
+    dropped = data.get("dropped_findings") or []
+    if dropped:
+        lines += ["", f"## 已归并的低效条目（{len(dropped)} 条，同根因由保留条目代表，未进入排序）", ""]
+        if data.get("drop_note"):
+            lines.append(f"- 归并说明：{data['drop_note']}")
+        for it in dropped:
+            lines.append(
+                f"- {it.get('orig_id') or it.get('id', '')} [{it.get('kind', '')}/{it.get('severity', '')}] "
+                f"`{it.get('where', '')}`（功能 {it.get('function_id', '')}）：{str(it.get('what') or '')[:120]}"
+            )
     skipped = data.get("skipped_s1_overlap") or []
     if skipped:
         lines += ["", "## 已被 S1 无用功能覆盖、不重复报告的条目", ""]

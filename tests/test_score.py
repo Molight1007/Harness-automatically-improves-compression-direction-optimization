@@ -335,9 +335,9 @@ def test_rewrite_weight_and_floor_follow_impl_score_but_delete_stays_one(tmp_pat
     assert u["action"] == "delete" and u["impl_score"] == 2 and u["impl_weight"] == 1.0
 
 
-def test_s1_useless_disposition_rewrite_moves_issue_to_modify_queue(tmp_path):
+def test_s1_useless_stays_delete_even_when_card_disposition_is_rewrite(tmp_path):
     audit = {
-        "functions": [{"id": "F1", "where": ["coding_agent.py:5-10"], "code_blocks": []}],
+        "functions": [{"id": "F1", "where": ["coding_agent.py:5-10"], "code_blocks": [{"where": ["coding_agent.py:5-10"]}]}],
         "useless": [{"id": "U1", "name": "loop", "where": "coding_agent.py:5-10", "verdict": "superseded"}],
     }
     findings = {"function_scores": {"F1": {"impl_score": 4, "score_basis": "b", "disposition": "rewrite"}}}
@@ -346,11 +346,12 @@ def test_s1_useless_disposition_rewrite_moves_issue_to_modify_queue(tmp_path):
     data = score.build_priority(_map(), root=root, audit=audit,
                                 findings=findings, gains=gains)
     x = data["issues"][0]
-    assert x["action"] == "rewrite" and x["queue"] == "modify"
-    assert x["impl_score"] == 4 and abs(x["impl_weight"] - 1.3) < 1e-9
-    assert abs(x["benefit"] - 0.03) < 1e-6 and x["benefit_source"] == "llm_est"
+    assert x["action"] == "delete" and x["queue"] == "delete"
+    assert x["impl_score"] == 4 and x["impl_weight"] == 1.0
+    assert x["card_disposition"] == "rewrite"
+    assert x["benefit_source"] == "program_k"
     plain = score.build_priority(_map(), root=root, audit=audit)
-    assert plain["issues"][0]["action"] == "delete" and plain["issues"][0]["impl_weight"] == 1.0
+    assert plain["issues"][0]["action"] == "delete" and plain["issues"][0]["card_disposition"] == ""
     keep = score.build_priority(_map(), root=root, audit=audit, findings={
         "function_scores": {"F1": {"impl_score": 4, "score_basis": "b", "disposition": "delete"}}})
-    assert keep["issues"][0]["action"] == "delete" and keep["issues"][0]["impl_weight"] == 1.0
+    assert keep["issues"][0]["action"] == "delete" and keep["issues"][0]["card_disposition"] == "delete"

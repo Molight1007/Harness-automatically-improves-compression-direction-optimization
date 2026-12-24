@@ -358,9 +358,10 @@ def build_priority(
     Delete: weight 1, benefit = program-measured K share. Rewrite: weight = 1 + 0.5*(10-score)/10
     from S2 impl_score (unscored = 1); benefit = measured waste_frac, else max of the issue's own
     gain t/l share and k_save/k_base (resource-equivalent estimates are labelled llm_resource),
-    else block share split, floored by 0.01*(10-score)/10. S1 useless cards whose S2 disposition
-    is rewrite move to the modify queue. Issues inside protected blocks or outside every block
-    are listed in excluded_issues. score = tau * confidence * benefit * weight / (1 + rho).
+    else block share split, floored by 0.01*(10-score)/10. S1 useless items always stay in the
+    delete queue; S2's card-level disposition is recorded as card_disposition and never flips the
+    item's action. Issues inside protected blocks or outside every block are listed in
+    excluded_issues. score = tau * confidence * benefit * weight / (1 + rho).
     """
     goal = str(goal or "mix").lower()
     goal = goal if goal in GOALS else "mix"
@@ -413,14 +414,6 @@ def build_priority(
     for r in raw:
         sc = _score_entry(r, fn_scores, card_spans)
         r["_score"] = sc
-        if (
-            r["action"] == "delete"
-            and r["source"] == "S1"
-            and r["kind"] == "useless_function"
-            and sc is not None
-            and sc.get("disposition") == "rewrite"
-        ):
-            r["action"] = "rewrite"
         locs = loc_list(r["where"])
         mb = _match_block(locs, cand_blocks, spans_by_block)
         r["_block"] = mb
@@ -455,6 +448,7 @@ def build_priority(
         conf, conf_basis = _confidence(r["kind"], r["verdict"], hard)
         impl_score = sc.get("score")
         impl_weight = 1.0 if action == "delete" else _impl_weight(impl_score)
+        card_disposition = str(sc.get("disposition") or "")
         target_k, k_ok = _measure_locs_k(root, locs)
         benefit = 0.0
         benefit_source = "unmeasured"
@@ -496,6 +490,7 @@ def build_priority(
             "rho": rho, "risk_parts": risk_parts, "target_k": target_k,
             "k_measured": bool(k_ok), "benefit": round(benefit, 6), "benefit_source": benefit_source,
             "impl_score": impl_score, "impl_weight": impl_weight,
+            "card_disposition": card_disposition,
             "score_base": round(score_base, 6), "score": round(tau * score_base, 6),
             "_arrival": idx,
         })
@@ -564,7 +559,7 @@ def build_priority(
         "risk_weights": RISK_WEIGHTS,
         "normalization": modes,
         "queue_policy": "排序：删除队列在前、改写队列在后（队列内按分数）；应用：改写先于删除（先替换后删除）",
-        "notes": "只排有 S1/S2 证据的问题；无证据块列 unassessed，不用块大小兜底；删除队权重恒 1、收益=程序按 where 行区间实测的 K 占比；改写队权重=1+0.5*(10-impl_score)/10（S2 实现质量分，无分=1），收益=实测 waste_frac 优先，其次方案按问题 id 的 gain：t/l 节省占比与 k_save/基线K 取大者（来源 llm_est / llm_k；gain_kind=resource 的等效折算记 llm_resource；无单条时按同块改写均摊），无实测/估计时用评分补底 0.01*(10-impl_score)/10（来源 llm_score_floor；无评分仍 0）；S1 判无用但 S2 disposition=rewrite 的卡转入改写队；score=tau*confidence*benefit*impl_weight/(1+rho)",
+        "notes": "只排有 S1/S2 证据的问题；无证据块列 unassessed，不用块大小兜底；删除队权重恒 1、收益=程序按 where 行区间实测的 K 占比；改写队权重=1+0.5*(10-impl_score)/10（S2 实现质量分，无分=1），收益=实测 waste_frac 优先，其次方案按问题 id 的 gain：t/l 节省占比与 k_save/基线K 取大者（来源 llm_est / llm_k；gain_kind=resource 的等效折算记 llm_resource；无单条时按同块改写均摊），无实测/估计时用评分补底 0.01*(10-impl_score)/10（来源 llm_score_floor；无评分仍 0）；S1 无用条目恒进删除队，S2 卡片级 disposition 只记为 card_disposition、不改变条目动作；score=tau*confidence*benefit*impl_weight/(1+rho)",
     }
     ranking = [[x["issue_id"], x["queue"], x["score"], x["rank"], x["apply_order"]] for x in issues]
     freeze_src = json.dumps(
@@ -615,8 +610,8 @@ def markdown(data: dict) -> str:
             continue
         lines += [
             f"## {title}", "",
-            "| 队列名次 | 问题 | 动作 | 类型/判定 | 位置 | 块 | 置信 | 实测K | 收益 | 收益来源 | 质量分 | 权重 | ρ | 分数 | 依据 |",
-            "|---:|---|---|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---|",
+            "| 队列名次 | 问题 | 动作 | 类型/判定 | 位置 | 块 | 置信 | 实测K | 收益 | 收益来源 | 质量分 | 权重 | 卡处置 | ρ | 分数 | 依据 |",
+            "|---:|---|---|---|---|---|---:|---:|---:|---|---:|---:|---|---:|---:|---|",
         ]
         for x in sorted(rows, key=lambda y: y.get("queue_rank", 0)):
             lines.append(
@@ -624,7 +619,8 @@ def markdown(data: dict) -> str:
                 f"{x.get('kind')}/{x.get('verdict')} | {x.get('where')} | {x.get('block_id')} | "
                 f"{x.get('confidence')} | {x.get('target_k')} | {x.get('benefit')} | "
                 f"{x.get('benefit_source')} | {x.get('impl_score') if x.get('impl_score') is not None else '-'} | "
-                f"{x.get('impl_weight')} | {x.get('rho')} | {x.get('score')} | {x.get('confidence_basis')} |"
+                f"{x.get('impl_weight')} | {x.get('card_disposition') or '-'} | {x.get('rho')} | "
+                f"{x.get('score')} | {x.get('confidence_basis')} |"
             )
         lines.append("")
     if data.get("unassessed"):

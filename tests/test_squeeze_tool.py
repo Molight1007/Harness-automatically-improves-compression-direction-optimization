@@ -238,6 +238,44 @@ def test_select_groups_keeps_a_representative_for_every_group():
     assert notes2 and "超过上限" in notes2[0]
 
 
+def test_select_groups_ranks_by_severity_and_gain_not_model_order():
+    allowed = {f"I{i}" for i in range(1, 7)}
+    findings = [
+        {"id": "I1", "severity": "low", "gain": "unknown"},
+        {"id": "I2", "severity": "low", "gain": "unknown"},
+        {"id": "I3", "severity": "medium", "gain": "unknown"},
+        {"id": "I4", "severity": "high", "gain": "unknown"},
+        {"id": "I5", "severity": "medium", "gain": "每条省 1 次调用"},
+        {"id": "I6", "severity": "high", "gain": "unknown"},
+    ]
+    groups = [
+        {"pattern": "p1", "ids": ["I1", "I2"], "keep_ids": ["I1"]},
+        {"pattern": "p2", "ids": ["I3", "I4"], "keep_ids": ["I3"]},
+        {"pattern": "p3", "ids": ["I5"], "keep_ids": ["I5"]},
+        {"pattern": "p4", "ids": ["I6"], "keep_ids": ["I6"]},
+    ]
+    keep, notes = impl.select_groups(groups, allowed, 2, findings=findings)
+    assert keep == ["I4", "I6"]
+    assert notes and "超过上限" in notes[0] and "2 组未留代表" in notes[0]
+    keep3, _ = impl.select_groups(groups, allowed, 3, findings=findings)
+    assert keep3 == ["I4", "I6", "I5"]
+
+
+def test_impl_markdown_lists_dropped_findings():
+    data = {
+        "implementations": [], "inefficiencies": [
+            {"id": "I1", "kind": "costly", "severity": "high", "where": "a.py:1", "function_id": "F1", "what": "w"},
+        ],
+        "dropped_findings": [
+            {"id": "I9", "orig_id": "I7", "kind": "waste", "severity": "low", "where": "a.py:9",
+             "function_id": "F2", "what": "并入 I1"},
+        ],
+        "drop_note": "同根因归并",
+    }
+    md = impl.markdown(data)
+    assert "已归并的低效条目" in md and "I7" in md and "同根因归并" in md
+
+
 class _SeqClient:
     def __init__(self, replies):
         self.replies = list(replies)
@@ -972,21 +1010,20 @@ def test_impl_skips_s2_finding_covered_by_s1_useless_item(tmp_path):
     assert "a.py:2-3" in impl.markdown(out) and "U1" in impl.markdown(out)
 
 
-def test_solve_disposition_forces_solution_type():
-    v = solve._batch_validate({"U1": {"kind": "useless_function", "disposition": "rewrite"}})
+def test_solve_card_disposition_does_not_force_solution_type():
+    v = solve._batch_validate({"U1": {"kind": "useless_function", "card_disposition": "rewrite"}})
     sol = {
         "problem_id": "U1", "type": "delete",
         "targets": [{"path": "a.py", "symbol": "f", "start": 1, "end": 2}],
         "change": "c", "contract": "same", "why_it_works": "w", "generalization": "g",
     }
-    errs = v({"solutions": [sol], "design_flaws": []})
-    assert any("rewrite" in e for e in errs)
+    assert v({"solutions": [sol], "design_flaws": []}) == []
     assert v({"solutions": [dict(sol, type="rewrite")], "design_flaws": []}) == []
-    v2 = solve._batch_validate({"U2": {"kind": "useless_function", "disposition": "delete"}})
-    assert any("delete" in e for e in v2({"solutions": [dict(sol, problem_id="U2", type="rewrite")], "design_flaws": []}))
+    v2 = solve._batch_validate({"U2": {"kind": "useless_function"}})
+    assert any("不能使用" in e or "只能使用" in e for e in v2({"solutions": [dict(sol, problem_id="U2", type="tool_or_flow")], "design_flaws": []}))
 
 
-def test_problem_carries_impl_score_and_disposition():
+def test_problem_carries_impl_score_and_card_disposition():
     audit_data = {
         "functions": [{"id": "F1", "name": "old", "where": ["a.py:1-2"], "code_blocks": []}],
         "useless": [{"id": "U1", "name": "old", "where": "a.py:1-2", "verdict": "unwired", "contract": "c"}],
@@ -999,7 +1036,7 @@ def test_problem_carries_impl_score_and_disposition():
     probs = solve._problems(audit_data, findings)
     u = next(p for p in probs if p["problem_id"] == "U1")
     i = next(p for p in probs if p["problem_id"] == "I1")
-    assert u["impl_score"] == 3 and u["disposition"] == "rewrite"
+    assert u["impl_score"] == 3 and u["card_disposition"] == "rewrite" and "disposition" not in u
     assert i["impl_score"] == 3 and i["severity"] == "high"
 
 
