@@ -1,8 +1,9 @@
-"""S4 deterministic low gates: only block clear bugs (protect / clean apply / compile+import+refs).
+"""S4 deterministic blockers: only stop changes that make the tree untestable.
 
-No evidence/confidence/size checks and no LLM review. Whether a change is worth keeping
-is decided later by evaluation (S5). Protection is checked against the *actual* diff
-and post-apply AST, not just declared target fields. Anchors: squeeze-v3-design.md §4.
+Blocking = scope/protection (protect/apply/generalize) + merged load check (compile,
+import entry, tools loader). Dangling refs and signature changes are recorded as
+risk_flags only: functional regressions are the signal the evaluation measures, not
+something a gate should veto. No LLM review. Anchors: squeeze-v3-design.md §4.
 """
 
 from __future__ import annotations
@@ -305,6 +306,21 @@ def check_tools_load(root: Path) -> tuple[bool, str]:
         tail = (proc.stderr or proc.stdout or "").strip().splitlines()
         return False, (tail[-1] if tail else "tools 加载失败")[:200]
     return True, ""
+
+
+def check_load(root: Path) -> list[str]:
+    """Merged usability check: compile all files, import the entry, load tools. Empty = usable."""
+    errs: list[str] = []
+    comp = verify.compile_all(root)
+    if not comp.passed:
+        return [f"compile 失败: {comp.failed_files[:3]}"]
+    imp = verify.import_entry(root, "coding_agent.py")
+    if not imp.passed:
+        return [f"import 失败: {imp.detail}"]
+    ok_tools, why_tools = check_tools_load(root)
+    if not ok_tools:
+        errs.append(f"工具加载失败: {why_tools}")
+    return errs
 
 
 def removed_names(before: dict[str, str], after: dict[str, str]) -> set[str]:

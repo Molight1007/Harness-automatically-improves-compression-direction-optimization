@@ -177,7 +177,7 @@ def run_behavior_tests(root: Path, timeout: int = 300) -> dict:
 
 
 def test_regression(before: dict, now: dict) -> list[str]:
-    """Errors introduced by a change relative to the baseline test snapshot."""
+    """Errors introduced by a change relative to the baseline test snapshot (record-only helper)."""
     if not before.get("available") or not now.get("available"):
         return []
     if now.get("ok"):

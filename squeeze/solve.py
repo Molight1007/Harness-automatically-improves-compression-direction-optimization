@@ -75,6 +75,7 @@ _SYSTEM = """你在为一个 Python 项目出修改方案。下面给出全部�
 - 每条问题只能出现在 solutions 或 design_flaws 之一；能在当前仓库内改代码解决，就必须写 solutions。
 - type 须与问题类型对应：无用功能（useless_function）只能 delete|rewrite；若问题带 card_disposition（这是 S2 对整张功能卡的处置：delete=整卡无用可整体删除，rewrite=卡片其余部分仍在使用或仍有价值、整卡保留并改写），它只说明卡片去留，不约束本条问题的方案类型；本条无用函数自身若没有调用点，方案应为 delete。低价值（low_value）只能 delete|rewrite|merge（按其 action 建议优先）；空耗或浪费（inefficiency）只能 rewrite|merge|tool_or_flow；判定恒真或结果无关（noop）只能 delete|rewrite；第二段剩余块（residual，R*）delete|rewrite|merge|tool_or_flow 均可用。
 - 删除仍被调用的代码时，把调用点一并列入 targets（先替换、后删除）。
+- 改写提示词文字时：保留原提示词里的 `<标签>`、`{占位符}`、全大写常量词和“必须 / 不得 / 确保 / 验证”类约束句，只压冗余描述。
 - 新实现取代旧实现时在原位替换，不并存两套等价实现。
 - 每个 solution 额外给 gain_est：gain_kind 必填（code | token | time | resource | none），再填 k_save（预计净省代码行，正数=代码变少；改写变短填正数、变长填负数）、t_save_frac（每任务 token 节省比例，−1 到 1；负数表示更费）、l_save_frac（每任务时间节省比例，−1 到 1；负数表示更慢）、basis（一句话说明怎么估的）。按改动实际省下的东西选 gain_kind：少代码行→code；少发请求或少传上下文→token；少等待或少计算→time；省内存、少复制、少读写磁盘、少起子进程、少重复初始化等折算不成前三样的→resource；确实只有可读性或正确性、没有任何可测节省→none。除 none 外必须给出正数估计：resource 类要折算成等效的 l_save_frac 或 t_save_frac（例如“每轮少一次全量字符串构造，约占单步 CPU 的 0.2%，填 0.002”），不能因为“不是行/token/时间”就填 0；估计可以保守，但不能用 0 代替没把握。
 - 新工具放 tools/<name>.py，提供 tool_info()（返回含 name/description/input_schema 的 dict）和 tool_function(...)；tools/__init__.py 自动发现模块，不要改注册表；不引入新依赖。

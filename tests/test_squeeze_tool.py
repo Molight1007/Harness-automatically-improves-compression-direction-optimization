@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from squeeze import audit, cli, gates, impl, k, llm, normalize, prep, review, rewrite, solve, v3util, verify
+from squeeze import audit, cli, gates, impl, k, llm, normalize, prep, rewrite, solve, v3util, verify
 
 
 # ------------------------------------------------------------------ k
@@ -155,13 +155,6 @@ def test_batch_validate_requires_generalization_and_flaw_reason():
     assert any("why_not_auto" in e for e in v_convert({"solutions": [], "design_flaws": [flaw]}))
     flaw2 = dict(flaw, why_not_auto="需要外部接口")
     assert v_convert({"solutions": [], "design_flaws": [flaw2]}) == []
-
-
-def test_review_validate_accepts_allow_or_reject_only():
-    assert review._validate({"verdict": "allow", "reason": "等价简化"}) == []
-    assert review._validate({"verdict": "REJECT", "reason": "截断历史"}) == []
-    assert review._validate({"verdict": "maybe", "reason": "x"})
-    assert review._validate({"verdict": "allow"})
 
 
 # ------------------------------------------------------------------ context_for
@@ -353,7 +346,7 @@ def test_apply_one_records_single_item_delta_k(tmp_path):
         "-    return x\n"
         "```\n"
     )
-    client = _SeqClient([raw, json.dumps({"verdict": "allow", "reason": "删除零引用函数"}, ensure_ascii=False)])
+    client = _SeqClient([raw])
     sol = {
         "problem_id": "U1", "type": "delete",
         "targets": [{"path": "coding_agent.py", "symbol": "unused_helper", "start": 7, "end": 9}],
@@ -363,49 +356,77 @@ def test_apply_one_records_single_item_delta_k(tmp_path):
     assert res["applied"], res["reason"]
     assert res["attempts"] == 1
     assert res["delta_k"] == -3
-    assert res["review"]["verdict"] == "allow"
+    assert res["risk_flags"] == []
     assert "unused_helper" not in (root / "coding_agent.py").read_text(encoding="utf-8")
 
 
-def test_apply_one_blocks_review_reject_and_retries(tmp_path):
+def test_apply_one_records_broken_refs_and_signature_as_risk_flags_not_block(tmp_path):
     root = tmp_path / "agent"
     root.mkdir()
     (root / "coding_agent.py").write_text(
-        "def main():\n    return 1\n\n\ndef self_improve():\n    return 2\n\n\ndef unused_helper():\n    x = 1\n    return x\n",
+        "def main():\n    return 1\n\n\ndef self_improve():\n    return 2\n\n\n"
+        "def helper():\n    return 3\n\n\ndef caller():\n    return helper() + 1\n",
         encoding="utf-8",
     )
     raw = (
         "```diff\n"
         "diff --git a/coding_agent.py b/coding_agent.py\n"
         "--- a/coding_agent.py\n+++ b/coding_agent.py\n"
-        "@@ -7,4 +7,0 @@\n"
-        "-def unused_helper():\n"
+        "@@ -9,2 +9,0 @@\n"
+        "-def helper():\n"
+        "-    return 3\n"
+        "```\n"
+    )
+    sol = {
+        "problem_id": "U1", "type": "delete",
+        "targets": [{"path": "coding_agent.py", "symbol": "helper", "start": 7, "end": 9}],
+        "change": "删除 helper", "why_it_works": "按证据删除", "generalization": "通用删除",
+    }
+    res = cli._apply_one(root, tmp_path / "out", _SeqClient([raw]), sol, 1, set())
+    # A dangling reference is the regression we want to measure, so it is kept and flagged.
+    assert res["applied"], res["reason"]
+    assert any("断链" in f and "helper" in f for f in res["risk_flags"]), res["risk_flags"]
+    assert "helper()" in (root / "coding_agent.py").read_text(encoding="utf-8")
+
+
+def test_apply_one_blocks_syntax_error_and_retries_with_feedback(tmp_path):
+    root = tmp_path / "agent"
+    root.mkdir()
+    (root / "coding_agent.py").write_text(
+        "def main():\n    return 1\n\n\ndef self_improve():\n    return 2\n\n\ndef extra():\n    x = 1\n    return x\n",
+        encoding="utf-8",
+    )
+    bad = (
+        "```diff\n"
+        "diff --git a/coding_agent.py b/coding_agent.py\n"
+        "--- a/coding_agent.py\n+++ b/coding_agent.py\n"
+        "@@ -9,3 +9,3 @@\n"
+        " def extra():\n"
+        "-    x = 1\n"
+        "+    x = = 1\n"
+        "     return x\n"
+        "```\n"
+    )
+    good = (
+        "```diff\n"
+        "diff --git a/coding_agent.py b/coding_agent.py\n"
+        "--- a/coding_agent.py\n+++ b/coding_agent.py\n"
+        "@@ -9,3 +9,0 @@\n"
+        "-def extra():\n"
         "-    x = 1\n"
         "-    return x\n"
         "```\n"
     )
-    reject = json.dumps({
-        "verdict": "reject", "reason": "截断工具输出会让模型看不到完整内容",
-        "suggested_fix": "只删除真正零引用的死代码",
-    }, ensure_ascii=False)
-    allow = json.dumps({"verdict": "allow", "reason": "仅删除零引用函数", "suggested_fix": "none"}, ensure_ascii=False)
     sol = {
         "problem_id": "U1", "type": "delete",
-        "targets": [{"path": "coding_agent.py", "symbol": "unused_helper", "start": 7, "end": 9}],
-        "change": "删除无调用的示例函数", "why_it_works": "没有任何引用", "generalization": "通用删除",
+        "targets": [{"path": "coding_agent.py", "symbol": "extra", "start": 7, "end": 9}],
+        "change": "删除 extra", "why_it_works": "无引用", "generalization": "通用删除",
     }
-
-    blocked = cli._apply_one(root, tmp_path / "out1", _SeqClient([raw, reject, raw, reject, raw, reject]), sol, 1, set())
-    assert not blocked["applied"]
-    assert blocked["attempts"] == 3
-    assert "审查门" in blocked["reason"]
-    assert blocked["review"]["verdict"] == "reject"
-    assert "unused_helper" in (root / "coding_agent.py").read_text(encoding="utf-8")
-
-    retried = cli._apply_one(root, tmp_path / "out2", _SeqClient([raw, reject, raw, allow]), sol, 1, set())
-    assert retried["applied"], retried["reason"]
-    assert retried["attempts"] == 2
-    assert retried["review"]["verdict"] == "allow"
+    client = _SeqClient([bad, good])
+    res = cli._apply_one(root, tmp_path / "out", client, sol, 1, set())
+    assert res["applied"], res["reason"]
+    assert res["attempts"] == 2
+    assert "extra" not in (root / "coding_agent.py").read_text(encoding="utf-8")
 
 
 # ------------------------------------------------------------------ prompt neutrality
@@ -427,8 +448,6 @@ def test_prompts_are_neutral_and_share_review_method():
         "S2_CONSOLIDATE": impl._CONSOLIDATE_SYSTEM,
         "S3": solve._SYSTEM,
         "S3_CONVERT": solve._CONVERT_ADDON,
-        "S4_REVIEW": review._SYSTEM,
-        "S4_OVERALL": review._SYSTEM_OVERALL,
     }
     forbidden = ("harness", "coding agent", "coding-agent", "解题", "模型能看到", "评分")
     for name, text in prompts.items():
@@ -665,31 +684,6 @@ def test_target_changes_warns_on_unchanged_existing_target():
     )
     assert errs == []
     assert warns and "b.py" in warns[0]
-
-
-def test_review_context_includes_before_after_and_callers():
-    before = {"m.py": "def f():\n    return 1\n\n\ndef g():\n    return f()\n"}
-    after = {"m.py": "def f():\n    return 2\n\n\ndef g():\n    return f()\n"}
-    targets = [{"path": "m.py", "symbol": "f", "start": 1, "end": 2}]
-    ctx = review.build_context(before, after, targets)
-    assert "改前" in ctx and "改后" in ctx and "调用点" in ctx
-    assert "return 1" in ctx and "return 2" in ctx
-    deleted = {"m.py": "def g():\n    return 0\n"}
-    ctx2 = review.build_context(before, deleted, targets)
-    assert "已被删除" in ctx2
-    ctx3 = review.build_context({"dead.py": "x = 1\n"}, {"dead.py": None}, [{"path": "dead.py"}])
-    assert "dead.py" in ctx3 and "x = 1" in ctx3
-
-
-def test_review_overall_reports_reject(tmp_path):
-    reply = json.dumps({"verdict": "reject", "reason": "两处改动互相抵消", "suggested_fix": "保留其一"}, ensure_ascii=False)
-    client = _SeqClient([reply])
-    out = review.review_overall(
-        client,
-        [{"problem_id": "I1", "type": "rewrite", "change": "c", "targets": []}],
-        "diff --git a/a.py b/a.py\n", tmp_path,
-    )
-    assert out["verdict"] == "reject" and "互相抵消" in out["reason"]
 
 
 def test_propose_diff_includes_problem_and_callers():
@@ -1093,16 +1087,6 @@ def test_solve_batch_failure_records_auto_flaw_and_continues(tmp_path):
     assert [s["problem_id"] for s in out["solutions"]] == ["I2"]
     assert len(out["design_flaws"]) == 1 and out["design_flaws"][0]["problem_id"] == "I1"
     assert out["design_flaws"][0]["auto"] is True and out["design_flaws"][0]["suggestion"] == ""
-
-
-def test_review_accepts_chinese_verdict(tmp_path):
-    assert review._validate({"verdict": "拒绝", "reason": "x"}) == []
-    assert review._validate({"verdict": "不予通过", "reason": "x"}) == []
-    assert review._norm_verdict("不通过") == "reject"
-    assert review._norm_verdict("允许") == "allow"
-    client = _SeqClient([json.dumps({"verdict": "拒绝", "reason": "r"}, ensure_ascii=False)])
-    out = review.review_change(client, {"problem_id": "I1"}, "diff", tmp_path, "1")
-    assert out["verdict"] == "reject"
 
 
 def test_ask_valid_guards_validator_exception(tmp_path):

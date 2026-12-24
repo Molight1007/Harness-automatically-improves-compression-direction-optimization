@@ -10,13 +10,14 @@
     python -m squeeze report   <run_dir>
     python -m squeeze restore  <agent_dir> --backup <run_dir>/backup
 
-map/audit/findings are read-only (no source edits). compress snapshots before editing; a failed
-proposal rolls back alone and a failed final static check restores the whole tree. The model's diff
-is normalized by programs before writing; one failed attempt is retried with feedback. Gates block
-clear bugs and reject task/repo-specific hardcoding; an LLM review gate rejects changes that
-reduce what the solving model can see or break live workflow steps. Evaluation decides later
-whether a change is worth keeping. block run copies the candidate into <out>/worktree and runs
-compress there (candidate dir untouched); it maps the outcome to compressed/unchanged/error.
+map/audit/findings are read-only (no source edits). compress snapshots before editing; each
+proposal is checked by scope gates (protect/apply/generalize) and one merged load check
+(compile + import entry + tools loader), and retried with feedback up to 3 times. Regressions
+that still load (dangling refs, signature changes, failed behavior tests, wrong behavior) are
+NOT blocked: they are recorded as risk_flags / behavior_tests, and evaluation decides whether
+the change was worth keeping. No LLM review gate and no whole-tree revert.
+block run copies the candidate into <out>/worktree and runs compress there (candidate dir
+untouched); it maps the outcome to compressed/unchanged/error.
 Anchors: docs/squeeze-v3-design.md, docs/squeeze-block-design.md.
 """
 
@@ -29,7 +30,7 @@ import sys
 from pathlib import Path
 
 from squeeze import audit as audit_mod
-from squeeze import blockmap, budget, costmap, elements, gates, harnessmap, impl as impl_mod, ledger, llm, normalize, patch, prep, promptrules, review, rewrite, solve
+from squeeze import blockmap, budget, costmap, elements, gates, harnessmap, impl as impl_mod, ledger, llm, normalize, patch, prep, rewrite, solve
 from squeeze import score as scoring
 from squeeze import v3util, verify
 from squeeze import graph as depgraph
@@ -387,7 +388,6 @@ def _restore_py(root: Path, before: dict[str, str]) -> None:
 def _apply_one(
     root: Path, out: Path, client: llm.Client, sol: dict, idx: int,
     excluded_paths: set[str], problem: dict | None = None,
-    behavior_base: dict | None = None,
 ) -> dict:
     sol = dict(sol)
     targets = [gates.normalize_target(t) for t in sol.get("targets", [])]
@@ -395,9 +395,9 @@ def _apply_one(
         "problem_id": sol.get("problem_id", ""), "type": sol.get("type", ""),
         "targets": targets, "applied": False, "reason": "",
         "changed_files": [], "new_files": [], "attempts": 0,
-        "normalized": [], "warnings": [], "target_spans": [], "delta_k": 0,
-        "generalization": str(sol.get("generalization") or ""), "review": {},
-        "signature_changes": [], "behavior_tests": {},
+        "normalized": [], "warnings": [], "risk_flags": [], "target_spans": [], "delta_k": 0,
+        "generalization": str(sol.get("generalization") or ""),
+        "signature_changes": [],
     }
     if not targets:
         res["reason"] = "方案没有 targets"
@@ -460,22 +460,6 @@ def _apply_one(
             res["reason"] = "泛化门: " + "；".join(spec_errs[:3])
             feedback = res["reason"]
             continue
-        try:
-            rev_ctx = review.build_context(sources_now, {**sources_now, **norm.texts}, targets)
-            rev = review.review_change(
-                client, sol, norm.diff, out / "raw", f"{idx:02d}-{attempt}",
-                problem=problem, context=rev_ctx,
-            )
-        except v3util.StageError as exc:
-            res["reason"] = f"审查门调用失败: {exc}"
-            feedback = "审查步骤没有拿到合法结果，请重新给出这份改动。"
-            continue
-        res["review"] = rev
-        if rev["verdict"] != "allow":
-            res["reason"] = "审查门: " + (rev["reason"] or "未通过")
-            hint = rev.get("suggested_fix") or ""
-            feedback = res["reason"] + (("；建议改法：" + hint) if hint and hint.lower() != "none" else "")
-            continue
         before_py = prep.read_py(root)
         try:
             normalize.write_texts(root, norm.texts)
@@ -495,44 +479,25 @@ def _apply_one(
         if not errs:
             errs.extend(gates.check_protected_intact(before_py, after_py))
         if not errs:
-            perrs = promptrules.check_prompt_changes(before_py, after_py)
-            if perrs:
-                errs.append("提示词契约门: " + "；".join(perrs[:3]))
-        if not errs:
-            comp = verify.compile_all(root)
-            if not comp.passed:
-                errs.append(f"compile 失败: {comp.failed_files[:3]}")
-        if not errs:
-            imp = verify.import_entry(root, "coding_agent.py")
-            if not imp.passed:
-                errs.append(f"import 失败: {imp.detail}")
-        if not errs:
-            ok_tools, why_tools = gates.check_tools_load(root)
-            if not ok_tools:
-                errs.append(f"工具加载失败: {why_tools}")
-        if not errs:
-            removed = gates.removed_names(before_py, after_py)
-            hits = gates.code_refs(prod_after, removed)
-            gone = {p for p in before_py if p not in after_py}
-            hits += gates.removed_file_refs(prod_after, gone)
-            if hits:
-                errs.append("断链门: 被删符号/文件仍有引用 " + "；".join(hits[:3]))
-        sig_errs, sig_warns = gates.check_signature_gate(before_py, after_py, targets)
-        res["signature_changes"] = gates.signature_changes(before_py, after_py)
-        res["warnings"].extend(sig_warns)
-        if not errs:
-            errs.extend(sig_errs)
-        if not errs and behavior_base and behavior_base.get("available"):
-            test_res = verify.run_behavior_tests(root)
-            res["behavior_tests"] = test_res
-            reg = verify.test_regression(behavior_base, test_res)
-            if reg:
-                errs.append("行为回归门: " + "；".join(reg[:3]))
+            errs.extend(gates.check_load(root))
         if errs:
             _restore_py(root, before_py)
             res["reason"] = "；".join(errs)
             feedback = res["reason"]
             continue
+        # Record-only checks: a functional regression is the signal the evaluation measures,
+        # not something this gate vetoes.
+        removed = gates.removed_names(before_py, after_py)
+        hits = gates.code_refs(prod_after, removed)
+        gone = {p for p in before_py if p not in after_py}
+        hits += gates.removed_file_refs(prod_after, gone)
+        if hits:
+            res["risk_flags"].append("断链: 被删符号/文件仍有引用 " + "；".join(hits[:3]))
+        sig_errs, sig_warns = gates.check_signature_gate(before_py, after_py, targets)
+        res["signature_changes"] = gates.signature_changes(before_py, after_py)
+        res["warnings"].extend(sig_warns)
+        if sig_errs:
+            res["risk_flags"].append("签名: " + "；".join(sig_errs[:3]))
 
         res["applied"] = True
         res["reason"] = ""
@@ -715,8 +680,9 @@ def cmd_compress(args: argparse.Namespace) -> int:
             "block_id": str(sol.get("_block_id") or ""),
             "targets": sol.get("targets", []), "applied": False, "reason": reason,
             "changed_files": [], "new_files": [], "attempts": 0, "normalized": [], "warnings": [],
-            "target_spans": [], "delta_k": 0, "generalization": str(sol.get("generalization") or ""),
-            "review": {}, "signature_changes": [], "behavior_tests": {},
+            "risk_flags": [], "target_spans": [], "delta_k": 0,
+            "generalization": str(sol.get("generalization") or ""),
+            "signature_changes": [],
         }
 
     try:
@@ -736,7 +702,7 @@ def cmd_compress(args: argparse.Namespace) -> int:
                     problem = problem_by_id.get(str(sol.get("problem_id") or ""))
                     res = _apply_one(
                         root, out, client, clean, i, excluded_paths,
-                        problem=problem, behavior_base=behavior_base,
+                        problem=problem,
                     )
                 res["block_id"] = str(sol.get("_block_id") or "")
             results.append(res)
@@ -744,7 +710,7 @@ def cmd_compress(args: argparse.Namespace) -> int:
                 "stage": "S4", "problem_id": res["problem_id"], "type": res["type"],
                 "block_id": res.get("block_id", ""),
                 "targets": res["targets"], "applied": res["applied"], "reason": res["reason"],
-                "attempts": res.get("attempts", 1),
+                "attempts": res.get("attempts", 1), "risk_flags": res.get("risk_flags", []),
             })
             if res.get("applied"):
                 applied_sols.append(sol)
@@ -752,13 +718,12 @@ def cmd_compress(args: argparse.Namespace) -> int:
                     now_k = kmod.measure(prep.read_py(root))["k_lines_nb"]
                     if now_k - before_k <= -delta_target:
                         stopped = True
-    except Exception as exc:  # noqa: BLE001 - never leave a half-edited tree on unexpected errors
-        patch.restore(root, out / "backup")
+    except Exception as exc:  # noqa: BLE001 - record the error; the pre-edit snapshot stays in backup/
         v3util.save_json(out / "04_result.json", {
-            "status": "error_reverted", "error": str(exc),
+            "status": "error", "error": f"{type(exc).__name__}: {exc}",
             "before_k": before_k, "meter": client.meter.as_dict(),
         })
-        print(f"apply failed and tree restored: {exc}", file=sys.stderr)
+        print(f"apply failed: {exc}", file=sys.stderr)
         return 5
 
     after_tree = prep.read_py(root)
@@ -767,66 +732,17 @@ def cmd_compress(args: argparse.Namespace) -> int:
 
     after_eval = verify.evaluate(root)
     layers = after_eval["layers"]
-    by_layer = {l["layer"]: l for l in layers}
-    passed = bool(by_layer.get("compile", {}).get("passed")) and bool(by_layer.get("import", {}).get("passed"))
     applied = [r for r in results if r["applied"]]
     status = "applied" if applied else "nothing_applied"
-    edit_diff_text = edit_diff
-    if not passed:
-        patch.restore(root, out / "backup")
-        status = "reverted_static_failure"
-        for r in results:
-            if r.get("applied"):
-                r["applied"] = False
-                r["reverted"] = True
-        applied = []
-        after_eval = verify.evaluate(root)
-        edit_diff_text = ""
-        (out / "04_edit.patch").write_text("", encoding="utf-8")
-
     final_tests: dict = {}
-    if passed and behavior_base.get("available"):
+    if applied and behavior_base.get("available"):
         final_tests = verify.run_behavior_tests(root)
-        if applied and verify.test_regression(behavior_base, final_tests):
-            patch.restore(root, out / "backup")
-            status = "reverted_behavior_failure"
-            for r in results:
-                if r.get("applied"):
-                    r["applied"] = False
-                    r["reverted"] = True
-            applied = []
-            after_eval = verify.evaluate(root)
-            edit_diff_text = ""
-            (out / "04_edit.patch").write_text("", encoding="utf-8")
-
-    overall: dict = {"verdict": "not_run", "reason": "无需整体审查（没有保留的改动或改动少于 2 条）",
-                     "suggested_fix": "none", "skipped": False}
-    if passed and len(applied) >= 2:
-        applied_solutions = [sol for sol, r in zip(ordered, results) if r.get("applied")]
-        try:
-            overall = review.review_overall(client, applied_solutions, edit_diff_text, out / "raw")
-        except Exception as exc:  # noqa: BLE001 - 审查没做完不能当成通过
-            overall = {
-                "verdict": "no_verdict", "reason": f"整体审查调用失败，未通过：{exc}",
-                "suggested_fix": "none", "skipped": False,
-            }
-        if overall.get("verdict") != "allow":
-            patch.restore(root, out / "backup")
-            status = "reverted_overall_review"
-            for r in results:
-                if r.get("applied"):
-                    r["applied"] = False
-                    r["reverted"] = True
-            applied = []
-            after_eval = verify.evaluate(root)
-            (out / "04_edit.patch").write_text("", encoding="utf-8")
-    # Measure the tree actually kept (after any revert) so token deltas never report reverted edits.
+    # Measured on the kept tree; no whole-tree revert (the pre-edit snapshot stays in backup/).
     final_prod = {
         p: t for p, t in prep.read_py(root).items()
         if not (p.startswith("tests/") or "/tests/" in p)
     }
     after_visible = int(elements.build_elements(final_prod)["summary"].get("visible_tokens_est_total") or 0)
-    layers = after_eval["layers"]
     v3util.save_json(out / "04_check.json", results)
 
     after_k = after_eval["measured"]["k_lines_nb"]
@@ -863,9 +779,10 @@ def cmd_compress(args: argparse.Namespace) -> int:
         "r_tvis": round((before_visible - after_visible) / before_visible, 6) if before_visible else 0.0,
         "solutions_total": n_sol,
         "applied": len(applied),
-        "reverted": status in ("reverted_static_failure", "reverted_overall_review", "reverted_behavior_failure"),
         "design_flaws": len(s3["design_flaws"]),
-        "overall_review": overall,
+        "risk_flags": [
+            f"{r.get('problem_id', '')}: {f}" for r in results for f in r.get("risk_flags", [])
+        ],
         "baseline_tests": behavior_base,
         "behavior_tests": final_tests,
         "apply_order": [str(s.get("problem_id") or "") for s in ordered],
@@ -933,7 +850,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     data = json.loads(path.read_text(encoding="utf-8"))
     keep = {k: data.get(k) for k in (
         "status", "before_k", "after_k", "delta_k_lines_nb", "solutions_total",
-        "applied", "design_flaws", "apply_order", "overall_review", "meter", "error",
+        "applied", "design_flaws", "apply_order", "risk_flags", "meter", "error",
     ) if k in data}
     print(json.dumps(keep, indent=2, ensure_ascii=False))
     for r in data.get("results", []):

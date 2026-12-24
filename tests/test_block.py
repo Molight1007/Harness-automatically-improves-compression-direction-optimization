@@ -109,9 +109,6 @@ def test_applied_maps_to_compressed_and_copies_patch(tmp_path, monkeypatch):
         "dry_run",
         "nothing_to_solve",
         "all_design_flaws",
-        "reverted_static_failure",
-        "reverted_behavior_failure",
-        "reverted_overall_review",
     ],
 )
 def test_unchanged_statuses_keep_no_patch(tmp_path, monkeypatch, raw):

@@ -31,9 +31,6 @@ _UNCHANGED = {
     "dry_run",
     "nothing_to_solve",
     "all_design_flaws",
-    "reverted_static_failure",
-    "reverted_behavior_failure",
-    "reverted_overall_review",
 }
 
 
