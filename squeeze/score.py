@@ -2,7 +2,8 @@
 
 Only S1/S2 findings become ranked issues; no-evidence blocks are listed as unassessed and are
 never scored by block size. Delete uses program-measured target K; rewrite uses measured waste
-or an optional LLM gain estimate. Anchors: docs/打分标准与评分细则_定稿v5_20261221.md §3.
+or an optional LLM gain estimate (larger of t/l save share and k_save/k_base).
+Anchors: docs/打分标准与评分细则_定稿v5_20261221.md §3.
 """
 
 from __future__ import annotations
@@ -258,8 +259,8 @@ def build_priority(
     """Rank S1/S2 issues, not blocks; no-evidence blocks stay unassessed.
 
     delete score = confidence * program-measured K share / (1+rho); rewrite benefit = measured
-    waste_frac, else the issue's own gain t/l, else block gain split across its rewrites, else 0.
-    alpha/goal/costs kept for API compatibility.
+    waste_frac, else the issue's own gain (max of t/l share and k_save/k_base), else block gain
+    split across its rewrites, else 0. alpha/goal/costs kept for API compatibility.
     """
     goal = str(goal or "mix").lower()
     goal = goal if goal in GOALS else "mix"
@@ -339,9 +340,10 @@ def build_priority(
                     g = gain_map.get(bid) or {}
                     div = max(1, rewrite_count.get(bid, 1))
                 share = max(0.0, float(g.get("t_save_frac") or 0.0), float(g.get("l_save_frac") or 0.0))
-                if share > 0:
-                    benefit = _clip(share / div)
-                    benefit_source = "llm_est"
+                k_share = max(0.0, float(g.get("k_save") or 0.0)) / k_base if k_base > 0 else 0.0
+                if share > 0 or k_share > 0:
+                    benefit = _clip(max(share, k_share) / div)
+                    benefit_source = "llm_est" if share >= k_share else "llm_k"
         tau = ACTION_WEIGHTS.get(action, 1.0)
         score_base = conf * benefit / (1.0 + LAMBDA * rho)
         issues.append({
@@ -419,7 +421,7 @@ def build_priority(
         "risk_weights": RISK_WEIGHTS,
         "normalization": modes,
         "queue_policy": "排序：删除队列在前、改写队列在后（队列内按分数）；应用：改写先于删除（先替换后删除）",
-        "notes": "只排有 S1/S2 证据的问题；无证据块列 unassessed，不用块大小兜底；删除收益=程序按 where 行区间实测的 K 占比；改写收益=实测 waste_frac 优先，其次方案按问题 id 的 gain 的 t/l 节省（无单条时按同块改写均摊），否则 0（按置信度与风险排）；score=tau*confidence*benefit/(1+rho)",
+        "notes": "只排有 S1/S2 证据的问题；无证据块列 unassessed，不用块大小兜底；删除收益=程序按 where 行区间实测的 K 占比；改写收益=实测 waste_frac 优先，其次方案按问题 id 的 gain：t/l 节省占比与 k_save/基线K 取大者（来源 llm_est / llm_k；无单条时按同块改写均摊），否则 0（按置信度与风险排）；score=tau*confidence*benefit/(1+rho)",
     }
     ranking = [[x["issue_id"], x["queue"], x["score"], x["rank"], x["apply_order"]] for x in issues]
     freeze_src = json.dumps(
@@ -432,7 +434,7 @@ def build_priority(
         x.pop("_arrival", None)
     return {
         "schema": "priority_v4",
-        "formula": "issue-level: score = tau * confidence * benefit / (1+rho); deletes: benefit=program-measured K share; rewrites: benefit=measured waste_frac or llm gain t/l; no-evidence blocks unassessed",
+        "formula": "issue-level: score = tau * confidence * benefit / (1+rho); deletes: benefit=program-measured K share; rewrites: benefit=measured waste_frac or llm gain max(t/l share, k_save/k_base); no-evidence blocks unassessed",
         "harness": {
             "map_hash": map_data.get("map_hash", ""),
             "k_before": map_data.get("audit", {}).get("k_total", 0),
