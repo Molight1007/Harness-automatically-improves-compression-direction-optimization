@@ -1,0 +1,188 @@
+"""Offline tests for issue-level priority scoring and block-map validators (server run only)."""
+
+from __future__ import annotations
+
+from squeeze import blockmap, k as kcount, score
+
+
+def _map():
+    atoms = [
+        {"id": "a1", "path": "prompts/p.py", "symbol": "system_prompt", "kind": "prompt",
+         "ranges": [[1, 3]], "k_lines_nb": 3, "protected": False},
+        {"id": "a2", "path": "tools/t.py", "symbol": "t", "kind": "tool",
+         "ranges": [[10, 30]], "k_lines_nb": 21, "protected": False},
+        {"id": "a3", "path": "coding_agent.py", "symbol": "main", "kind": "function",
+         "ranges": [[1, 3]], "k_lines_nb": 3, "protected": True},
+        {"id": "a4", "path": "coding_agent.py", "symbol": "loop", "kind": "function",
+         "ranges": [[5, 10]], "k_lines_nb": 5, "protected": False},
+    ]
+    blocks = [
+        {"id": "B01", "name": "system prompt", "layer": "L2", "status": "candidate",
+         "atom_ids": ["a1"], "features": {"k_lines_nb": 3, "visible_tokens_est": 1000,
+                                          "static_ref_blocks": 1, "static_mentions": 10}},
+        {"id": "B02", "name": "bash tool", "layer": "L3", "status": "candidate",
+         "atom_ids": ["a2"], "features": {"k_lines_nb": 21, "visible_tokens_est": 2000,
+                                          "static_ref_blocks": 0, "static_mentions": 5}},
+        {"id": "B03", "name": "main", "layer": "L1", "status": "protected",
+         "atom_ids": ["a3"], "features": {"k_lines_nb": 3, "visible_tokens_est": 0,
+                                          "static_ref_blocks": 0, "static_mentions": 0}},
+        {"id": "B04", "name": "loop", "layer": "L1", "status": "candidate",
+         "atom_ids": ["a4"], "features": {"k_lines_nb": 5, "visible_tokens_est": 0,
+                                          "static_ref_blocks": 0, "static_mentions": 0}},
+    ]
+    return {
+        "schema": "harness_map_v3", "map_hash": "test-map-hash",
+        "atoms": atoms, "blocks": blocks, "audit": {"k_total": 32},
+    }
+
+
+def _root(tmp_path):
+    root = tmp_path / "agent"
+    (root / "tests").mkdir(parents=True)
+    (root / "prompts").mkdir()
+    (root / "tools").mkdir()
+    (root / "prompts" / "p.py").write_text("A = 1\nB = 2\nC = 3\n", encoding="utf-8")
+    (root / "tools" / "t.py").write_text(
+        "".join(f"v{i} = {i}\n" for i in range(1, 31)), encoding="utf-8"
+    )
+    (root / "coding_agent.py").write_text(
+        "def main():\n    x = 1\n    return x\n\ndef loop():\n    a = 1\n    b = 2\n"
+        "    c = 3\n    d = 4\n    return a + b + c + d\n",
+        encoding="utf-8",
+    )
+    (root / "tests" / "test_loop.py").write_text(
+        "from coding_agent import loop\n\ndef test_loop():\n    loop()\n", encoding="utf-8"
+    )
+    return root
+
+
+def _loop_k():
+    seg = "def loop():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n    return a + b + c + d"
+    return kcount.count_lines_nb(seg)
+
+
+def test_no_evidence_blocks_are_unassessed_not_scored(tmp_path):
+    data = score.build_priority(_map(), root=_root(tmp_path))
+    assert data["issues"] == [] and data["candidates"] == []
+    assert {b["block_id"] for b in data["unassessed"]} == {"B01", "B02", "B04"}
+    assert all("score" not in b for b in data["unassessed"])
+    assert any(e["block_id"] == "B03" for e in data["excluded"])
+    assert data["params"]["normalization"]["k"] == "unmeasured"
+    assert data["params"]["queue_policy"].startswith("排序：删除队列在前")
+
+
+def test_useless_delete_uses_program_measured_k(tmp_path):
+    audit = {"useless": [{"id": "U1", "name": "loop", "where": "coding_agent.py:5-10",
+                          "verdict": "superseded", "replaced_by": "coding_agent.py:9"}]}
+    data = score.build_priority(_map(), root=_root(tmp_path), audit=audit)
+    x = data["issues"][0]
+    assert x["issue_id"] == "U1" and x["action"] == "delete" and x["queue"] == "delete"
+    assert x["confidence"] == 0.75 and x["block_id"] == "B04"
+    assert x["target_k"] == _loop_k() and x["benefit_source"] == "program_k"
+    assert abs(x["benefit"] - _loop_k() / 32) < 1e-6 and x["score"] > 0
+    assert x["rank"] == 1 and x["queue_rank"] == 1
+    assert data["candidates"][0]["block_id"] == "B04" and data["candidates"][0]["best_issue"] == "U1"
+
+
+def test_rewrite_without_measure_is_zero_not_size_based(tmp_path):
+    findings = {"inefficiencies": [{"id": "I1", "kind": "costly", "where": "tools/t.py:10-30",
+                                   "what": "x", "why": "y"}]}
+    data = score.build_priority(_map(), root=_root(tmp_path), findings=findings)
+    x = data["issues"][0]
+    assert x["action"] == "rewrite" and x["queue"] == "modify" and x["confidence"] == 0.60
+    assert x["benefit"] == 0.0 and x["benefit_source"] == "unmeasured" and x["score"] == 0.0
+    assert x["target_k"] > 0  # measured for information, never used as rewrite benefit
+    assert {b["block_id"] for b in data["unassessed"]} == {"B01", "B04"}
+
+
+def test_rewrite_benefit_prefers_measured_waste_and_shares_gain(tmp_path):
+    findings = {"inefficiencies": [
+        {"id": "I1", "kind": "costly", "where": "tools/t.py:10-20", "what": "x", "why": "y"},
+        {"id": "I2", "kind": "duplicate", "where": "tools/t.py:21-30", "what": "x", "why": "y"},
+    ]}
+    root = _root(tmp_path)
+    est = score.build_priority(_map(), root=root, findings=findings,
+                               gains={"B02": {"t_save_frac": 0.2, "l_save_frac": 0.1}})
+    i1, i2 = sorted(est["issues"], key=lambda z: z["issue_id"])
+    assert i1["benefit_source"] == "llm_est" and abs(i1["benefit"] - 0.1) < 1e-6
+    assert abs(i2["benefit"] - 0.1) < 1e-6 and i1["score"] > 0
+    meas = score.build_priority(_map(), root=root, findings=findings,
+                                metrics={"I1": {"waste_frac": 0.5}})
+    m1 = next(z for z in meas["issues"] if z["issue_id"] == "I1")
+    assert m1["benefit_source"] == "measured_waste" and m1["benefit"] == 0.5
+    assert m1["score"] > i1["score"]
+
+
+def test_always_true_kind_defaults_to_delete_with_strong_confidence(tmp_path):
+    findings = {"inefficiencies": [{"id": "I9", "kind": "always_true", "where": "prompts/p.py:1-3",
+                                   "what": "恒真判定", "why": "与结果无关"}]}
+    data = score.build_priority(_map(), root=_root(tmp_path), findings=findings)
+    x = data["issues"][0]
+    assert x["action"] == "delete" and x["confidence"] == 0.75
+    assert "恒真或与结果无关" in x["confidence_basis"]
+
+
+def test_hard_evidence_tier_and_deterministic_freeze(tmp_path):
+    root = _root(tmp_path)
+    audit = {"useless": [{"id": "U1", "name": "loop", "where": "coding_agent.py:5-10",
+                          "verdict": "unwired"}]}
+    a = score.build_priority(_map(), root=root, audit=audit, hard_ids={"B04"})
+    b = score.build_priority(_map(), root=root, audit=audit, hard_ids={"B04"})
+    assert a["issues"][0]["confidence"] == 0.90
+    assert a["params"]["evidence_tiers"]["hard"] == 0.90
+    assert a["freeze"]["priority_hash"] == b["freeze"]["priority_hash"]
+    c = score.build_priority(_map(), root=root, audit=audit, baselines={"k": 100})
+    assert a["issues"][0]["score"] != c["issues"][0]["score"]
+    assert a["freeze"]["priority_hash"] != c["freeze"]["priority_hash"]
+
+
+def test_delete_queue_listed_before_modify_and_apply_order_is_modify_first(tmp_path):
+    audit = {"useless": [{"id": "U1", "where": "coding_agent.py:5-10", "verdict": "unwired"}]}
+    findings = {"inefficiencies": [{"id": "I1", "kind": "costly", "where": "tools/t.py:10-30",
+                                   "what": "x", "why": "y"}]}
+    data = score.build_priority(_map(), root=_root(tmp_path), audit=audit, findings=findings)
+    assert [x["issue_id"] for x in data["issues"]] == ["U1", "I1"]
+    assert data["issues"][0]["rank"] == 1 and data["issues"][1]["rank"] == 2
+    i1 = next(x for x in data["issues"] if x["issue_id"] == "I1")
+    u1 = next(x for x in data["issues"] if x["issue_id"] == "U1")
+    assert i1["apply_order"] == 1 and u1["apply_order"] == 2
+    md = score.markdown(data)
+    assert "删除队列" in md and "改写队列" in md
+
+
+def test_indented_method_where_is_measurable(tmp_path):
+    root = _root(tmp_path)
+    (root / "cls.py").write_text(
+        "class C:\n    def m(self):\n        a = 1\n        b = 2\n        return a + b\n",
+        encoding="utf-8",
+    )
+    m = _map()
+    m["atoms"].append({"id": "a5", "path": "cls.py", "symbol": "C.m", "kind": "method",
+                       "ranges": [[2, 5]], "k_lines_nb": 4, "protected": False})
+    m["blocks"].append({"id": "B05", "name": "method", "layer": "L4", "status": "candidate",
+                        "atom_ids": ["a5"], "features": {"k_lines_nb": 4, "visible_tokens_est": 0,
+                                                         "static_ref_blocks": 0, "static_mentions": 0}})
+    audit = {"useless": [{"id": "U2", "where": "cls.py:2-5", "verdict": "unwired"}]}
+    data = score.build_priority(m, root=root, audit=audit)
+    x = data["issues"][0]
+    expected = kcount.count_lines_nb("def m(self):\n    a = 1\n    b = 2\n    return a + b")
+    assert x["k_measured"] is True and x["target_k"] == expected and x["score"] > 0
+
+
+def test_chunk_validator_blocks_missing_split_and_mixed_protection():
+    validate = blockmap._chunk_validate({"a1", "a2", "a3"}, {"a3"}, [["a1", "a2"]])
+    ok = {"blocks": [
+        {"name": "g", "layer": "L2", "atoms": ["a1", "a2"]},
+        {"name": "p", "layer": "L0", "atoms": ["a3"]},
+    ]}
+    assert validate(ok) == []
+    split = {"blocks": [
+        {"name": "x", "layer": "L2", "atoms": ["a1"]},
+        {"name": "y", "layer": "L2", "atoms": ["a2"]},
+        {"name": "p", "layer": "L0", "atoms": ["a3"]},
+    ]}
+    assert any("硬耦合" in e for e in validate(split))
+    mixed = {"blocks": [{"name": "m", "layer": "L2", "atoms": ["a1", "a2", "a3"]}]}
+    assert any("保护" in e for e in validate(mixed))
+    missing = {"blocks": [{"name": "g", "layer": "L2", "atoms": ["a1", "a2"]}]}
+    assert any("未被任何块覆盖" in e for e in validate(missing))

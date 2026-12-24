@@ -380,6 +380,7 @@ def test_prompts_are_neutral_and_share_review_method():
         "REVIEW_METHOD": v3util.REVIEW_METHOD,
         "S0_CHUNK": harnessmap._SYSTEM_CHUNK,
         "S0_MERGE": harnessmap._SYSTEM_MERGE,
+        "S0_FLOW": harnessmap._SYSTEM_FLOW,
         "S1": audit._SYSTEM,
         "S1_MISSING": audit._MISSING_SYSTEM,
         "S1_UNCLAIMED": audit._UNCLAIMED_SYSTEM,

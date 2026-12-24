@@ -21,17 +21,12 @@ terminal-bench 2.1 只在磁盘允许时用于泛化性验证。RRSI 只借**统
 系统 Python **没装 radon**，直接 `python -m evo` 会 ModuleNotFoundError。一律用工作区 venv：
 
 ```
-.venv\Scripts\python.exe -m pytest                 # 67 个测试文件（静态 978 个 def test_，覆盖 evo 与 squeeze 46 个用例）
-.venv\Scripts\python.exe -m evo <子命令> --help    # 36 个子命令
-.venv\Scripts\python.exe -m squeeze --help         # 压缩主线（scan/map/audit/findings/compress/report/restore）
+.venv\Scripts\python.exe -m pytest                 # 跑测试
+.venv\Scripts\python.exe -m evo <子命令> --help    # 看 evo 子命令
+.venv\Scripts\python.exe -m squeeze --help         # 看压缩主线子命令
 ```
 
 **本地不跑评测**（铁律）：只跑单元测试与 `--help`，任何 Docker / LLM 调用型实验一律上服务器。
-
-子命令：`version measure scan prestudy ablate ablate-run census traces-merge baseline
-harbor-results harbor-run run simplify workforce simplify-effect incident ai-cleanup ledger state freeze
-compare power version-compare round evolve-round propose diagnose diagnose-merge faults fault-cases
-fault-run report verify-evidence apply`
 
 依赖：`radon / PyYAML / filelock / openai`，测试需 `pytest`（`evo` 用 radon/PyYAML/filelock，`squeeze` 只用标准库与 `openai`）。**不要引入 numpy、pandas、scipy、matplotlib**——
 统计口径是自己手写的（`evo/domain/stats.py`、`evo/application/power.py`、`evo/domain/gate.py`），
@@ -41,16 +36,16 @@ fault-run report verify-evidence apply`
 
 | 路径 | 内容 |
 |---|---|
-| `evo/adapters/` | 外部接入：`deepseek` `llm` `git_worktree` `harbor_tb21` `store_fs` `coverage_py` `traced_terminus2` |
-| `evo/application/` | 用例编排：`ablate` `apply` `armrun` `baseline` `compare` `diagnose` `evolve` `faultcase` `faultrun` `freeze` `power` `prestudy` `propose` `report` `round` `runstate` `simplify` `simplify_arm` `simplify_effect` `traces` `version_compare` `workforce` |
-| `evo/domain/` | 判据与度量：`gate` `kmetrics` `stats` `ablation` `ai_cleanup` `arms` `census` `components` `coreset` `critic` `evolve` `faults` `generalization` `incidents` `ledger` `prestudy` `protection` `protocol` `scan` `state` `verify` `workforce` |
+| `evo/adapters/` | 外部接入适配层 |
+| `evo/application/` | 用例编排 |
+| `evo/domain/` | 判据与度量 |
 | `evo/contracts/` | 数据契约 |
-| `evo_mcp/` | MCP server（6 只读含 office + 2 F 写工具已接） |
-| `squeeze/` | 当前主线（压缩方向）：20 个 `.py`，S0–S4 流程；`tests/test_squeeze_tool.py` 46 个用例 |
+| `evo_mcp/` | MCP server |
+| `squeeze/` | 当前主线（压缩方向，S0–S4 流程） |
 | `configs/` | 外部 MCP server 示例配置（git/Playwright/markitdown，uvx/npx 可用；核心不依赖） |
-| `tests/` | 67 个测试文件（覆盖 evo 与 squeeze；静态 978 个 `def test_`，收集数以 pytest 为准） |
+| `tests/` | 测试（覆盖 evo 与 squeeze） |
 | `vendor/terminus2` | 对标锚点源码（只读参照） |
-| `specs/tasksets` | 任务集清单（当前：`swe_django_30.txt` / `probe_django_b30.txt`） |
+| `specs/tasksets` | 任务集清单 |
 | `third_party/rrsi` | 对标论文 RRSI 源码（**gitignore**） |
 | `external/` | HGM 仓库、数据集、论文 PDF、22 个对标仓库（**gitignore，不要提交**） |
 | `runs/` | 实验产物（**gitignore**） |
@@ -147,23 +142,21 @@ Auditing（2609.00069）也会归类为 tampering。所以交付的是「替换 
 - 「只有 / 全都 / 唯一 / 没有一篇」开头的句子，必须附穷举清单。
 - 说「某方法缺少 X」之前，必须搜过正文 + 全部附录。
 
-## Skill 使用约定（2026-12-17 更新）
+## Skill 使用约定（2026-12-20 更新）
 
-用户级技能在 `C:\Users\35174\.workbuddy\skills\`，全部中文名（如 `代码审核`、`代码生成规范`、
-`架构图生成`、`代码可视化`、`测试流程`、`临时文件管理`）；2026-11-04 版英文名清单已失效，不要再引用。
+用户级技能在 `C:\Users\35174\.workbuddy\skills\`，以中文名为准。pstack 60 个已中文化安装（`~/.workbuddy/skill-collections/pstack/README.md` 有对照表）。
 
-- 写/改代码：先读「代码生成规范」；审核用「代码审核」
-- 架构图/流程图：「架构图生成」或「代码可视化」
+- 默认工作方式按「土豆姐模式」：每个任务开工先加载技能「阿衡工作流」（用户级 `~/.workbuddy/skills/阿衡工作流/SKILL.md`），按它走；写码前先定数据形状，跨函数边界先画架构，做完拿出来证明能跑，任何数字过「说清数字」。
+- 架构图/流程图：「架构图生成」
 - 临时文件：一律落项目根 `.tmp/`（见「临时文件管理」）
 - `self-improving-agent` 的记录**写到 auto-memory，不要在项目根新建 `.learnings/`**——
   本项目已有 auto-memory + 内部经验库两套记录，不要长第三套。
 
 已删除且**不要再装回来**：`fix-code`（主张 Grep-first，与纪律 ③ 相反）、
-`python-programmer`（no for-loops / 79 字符等，与 `evo/` 现状 212 个 for 循环、537 行超 79 字符、纪律 ① 冲突）。
+`python-programmer`（no for-loops / 79 字符等，与 `evo/` 现状 212 个 for 循环、537 行超 79 字符、纪律 ① 冲突）、
+以及 2026-12-20 规则大扫除移出的 16 个自建技能（清单见 `~/.workbuddy/cleanup-archive-20261220/MANIFEST.md`）。
 
 ## 不要做的事
 
 - 不要 `git add -f` 任何被 gitignore 的目录（`external/` `runs/` `论文准备/` `.tmp/` `.venv/`）。
-- 不要把临时文件写到项目根；统一落 `.tmp/`。
 - 不要为了「代码质量」做风格重写。目标是**净代码行下降且行为对等**，不是符合某个通用风格规范。
-- 不要在 n<10 的样本上宣布优化有效。

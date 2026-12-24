@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 from squeeze import llm, prep
-from squeeze.v3util import as_int, ask_valid, is_int_like, loc_list, parse_loc, text_list
+from squeeze.v3util import StageError, as_int, ask_valid, is_int_like, loc_list, parse_loc, text_list
 
 _SYSTEM_CHUNK = """你在读一个 Python 项目的源码（带真实行号）。请还原它被调用一次时的主要过程，只依据给出的代码事实：
 1. chunk_summary：本块整体负责什么（1-3 句）。
@@ -20,13 +20,17 @@ _SYSTEM_CHUNK = """你在读一个 Python 项目的源码（带真实行号）�
 只输出一个 JSON 对象：
 {"chunk_summary":"...","functions":[{"name":"...","purpose":"...","where":["path.py:10-40"]}],"workflow":[{"when":"...","what":"...","where":"path.py:12","functions":["..."]}],"relations":["..."]}"""
 
-_SYSTEM_MERGE = """下面是同一个 Python 项目按源码分块阅读后得到的局部记录。请合并成一份完整的结构与流程说明：
-- system_summary：这个项目完整运行一次时做什么。
-- functions：功能清单，每项含唯一 id（F1、F2、...）、name、purpose（存在的理由）、where（path:起始行-结束行 列表，必须来自给定文件与行号）。
-- workflow：按真实执行顺序排列的步骤，每项 step（从 1 递增）、when、what、where（path:行）、functions（功能 id 列表）。
-- relations：功能间关系，每项 from、to（功能 id）、kind（calls|data|prompt|tool 之一）、note。
-合并重复功能；只保留能从给定材料确认的内容，不要编造；每个源码文件必须至少出现在一个 functions[].where 或 workflow[].where 中。只输出 JSON：
-{"system_summary":"...","functions":[{"id":"F1","name":"...","purpose":"...","where":["path.py:10-40"]}],"workflow":[{"step":1,"when":"...","what":"...","where":"path.py:12","functions":["F1"]}],"relations":[{"from":"F1","to":"F2","kind":"calls","note":"..."}]}"""
+_SYSTEM_MERGE = """下面是同一个 Python 项目按源码分块阅读后得到的局部记录。请合并成一份完整的功能清单：
+- system_summary：这个项目完整运行一次时做什么（2-4 句）。
+- functions：功能清单，每项含唯一 id（F1、F2、...）、name（简短功能名）、purpose（它存在的理由，1-2 句）、where（path:起始行-结束行 列表，必须来自给定文件与行号）。
+合并重复或同一功能散落多处的内容；只保留能从给定材料确认的内容，不要编造。只输出 JSON：
+{"system_summary":"...","functions":[{"id":"F1","name":"...","purpose":"...","where":["path.py:10-40"]}]}"""
+
+_SYSTEM_FLOW = """下面给出同一个 Python 项目按源码分块阅读后的局部记录，以及已合并的功能清单（id | name | purpose）。请输出完整的执行流程与功能关系：
+- workflow：按真实执行顺序排列的步骤，每项 step（从 1 递增）、when（何时触发）、what（做什么）、where（path:行）、functions（功能 id 列表，必须来自已给清单）。
+- relations：功能间关系，每项 from、to（必须来自已给功能 id）、kind（calls|data|prompt|tool 之一）、note（简短说明）。
+每个源码文件都必须至少出现在一个 workflow.where 或 functions.where 中（functions 已覆盖的不用重复）。只输出 JSON：
+{"workflow":[{"step":1,"when":"...","what":"...","where":"path.py:12","functions":["F1"]}],"relations":[{"from":"F1","to":"F2","kind":"calls","note":"..."}]}"""
 
 
 def _validate_chunk(data: dict) -> list[str]:
@@ -123,8 +127,87 @@ def _validate_map(data: dict, allowed_files: set[str]) -> list[str]:
     return errs
 
 
+def _validate_funcs(data: dict, allowed_files: set[str]) -> list[str]:
+    """Validate the functions-merge half: system_summary + functions (ids unique, locations known)."""
+    errs: list[str] = []
+    if not isinstance(data, dict):
+        return ["顶层不是 JSON 对象"]
+    if not str(data.get("system_summary") or "").strip():
+        errs.append("system_summary 不能为空")
+    funcs = data.get("functions")
+    ids: set[str] = set()
+    if not isinstance(funcs, list) or not funcs:
+        errs.append("functions 必须是非空数组")
+        funcs = []
+    for i, f in enumerate(funcs):
+        if not isinstance(f, dict):
+            errs.append(f"functions[{i}] 不是对象")
+            continue
+        fid = str(f.get("id") or "").strip()
+        if not fid:
+            errs.append(f"functions[{i}] 缺 id")
+        elif fid in ids:
+            errs.append(f"功能 id 重复: {fid}")
+        else:
+            ids.add(fid)
+        if not str(f.get("name") or "").strip() or not str(f.get("purpose") or "").strip():
+            errs.append(f"functions[{i}] 缺 name/purpose")
+        locs = loc_list(f.get("where"))
+        if not locs:
+            errs.append(f"functions[{i}] 缺 where 数组")
+        else:
+            for w in locs:
+                p, _, _ = parse_loc(w)
+                if p not in allowed_files:
+                    errs.append(f"functions[{i}] where 指向不存在的文件: {w}")
+    return errs
+
+
+def _validate_flow(data: dict, ids: set[str], allowed_files: set[str], func_files: set[str]) -> list[str]:
+    """Validate the flow-merge half: workflow/relations refs plus full-file coverage."""
+    errs: list[str] = []
+    if not isinstance(data, dict):
+        return ["顶层不是 JSON 对象"]
+    wf = data.get("workflow")
+    if not isinstance(wf, list) or not wf:
+        errs.append("workflow 必须是非空数组")
+        wf = []
+    covered = set(func_files)
+    for i, s in enumerate(wf):
+        if not isinstance(s, dict):
+            errs.append(f"workflow[{i}] 不是对象")
+            continue
+        if not str(s.get("what") or "").strip() or not str(s.get("when") or "").strip():
+            errs.append(f"workflow[{i}] 缺 when/what")
+        if "step" in s and not is_int_like(s.get("step")):
+            errs.append(f"workflow[{i}].step 必须是整数")
+        for w in loc_list(s.get("where")):
+            p, _, _ = parse_loc(w)
+            if p and p not in allowed_files:
+                errs.append(f"workflow[{i}].where 指向不存在的文件: {w}")
+            elif p:
+                covered.add(p)
+        for fid in text_list(s.get("functions")):
+            if fid not in ids:
+                errs.append(f"workflow[{i}] 引用了不存在的功能 id: {fid}")
+    rels = data.get("relations")
+    if not isinstance(rels, list):
+        errs.append("relations 必须是数组")
+        rels = []
+    for i, r in enumerate(rels):
+        if not isinstance(r, dict):
+            errs.append(f"relations[{i}] 不是对象")
+            continue
+        if str(r.get("from")) not in ids or str(r.get("to")) not in ids:
+            errs.append(f"relations[{i}] 的 from/to 必须是已有功能 id")
+    missing = sorted(allowed_files - covered)
+    if missing:
+        errs.append(f"以下源码文件未出现在 functions 或 workflow 的 where 中: {', '.join(missing)}")
+    return errs
+
+
 def build(client: llm.Client, sources: dict[str, str], index: dict, chunks: list[dict], raw_dir: Path) -> dict:
-    """Run S0: per-chunk reading then one merge call. Raises StageError on failure."""
+    """Run S0: per-chunk reading then two merge calls (functions; flow). Raises StageError on failure."""
     from squeeze.prep import render_chunk
 
     brief = prep.brief_index(index)
@@ -159,17 +242,46 @@ def build(client: llm.Client, sources: dict[str, str], index: dict, chunks: list
         brief
         + "\n\n各分块的阅读结果（JSON）：\n"
         + json.dumps(parts, ensure_ascii=False, indent=1)
-        + "\n\n请合并成完整的结构与流程说明，输出 JSON。"
+        + "\n\n请合并成完整的功能清单，输出 JSON。"
     )
     allowed_files = set(sources)
 
-    def validate_map(data: dict) -> list[str]:
-        return _validate_map(data, allowed_files)
-
-    merged = ask_valid(
+    merged_funcs = ask_valid(
         client, _SYSTEM_MERGE, merge_user, tag="merge", raw_dir=raw_dir,
-        stage="s0", validate=validate_map, max_tokens=14000,
+        stage="s0", validate=lambda d: _validate_funcs(d, allowed_files), max_tokens=16000,
     )
+    funcs_list = [f for f in merged_funcs.get("functions", []) if isinstance(f, dict)]
+    ids = {str(f.get("id") or "").strip() for f in funcs_list} - {""}
+    func_files: set[str] = set()
+    for f in funcs_list:
+        for w in loc_list(f.get("where")):
+            p, _, _ = parse_loc(w)
+            if p:
+                func_files.add(p)
+    funcs_brief = "\n".join(
+        f"- {f.get('id')} | {f.get('name')} | {str(f.get('purpose') or '')[:80]}"
+        for f in funcs_list
+    )
+    flow_user = (
+        merge_user
+        + "\n\n已合并的功能清单（id | name | purpose）：\n"
+        + funcs_brief
+        + "\n\n请输出 workflow 与 relations，输出 JSON。"
+    )
+    flow = ask_valid(
+        client, _SYSTEM_FLOW, flow_user, tag="merge-flow", raw_dir=raw_dir,
+        stage="s0", validate=lambda d: _validate_flow(d, ids, allowed_files, func_files),
+        max_tokens=16000,
+    )
+    merged = {
+        "system_summary": str(merged_funcs.get("system_summary") or "").strip(),
+        "functions": funcs_list,
+        "workflow": flow.get("workflow") or [],
+        "relations": flow.get("relations") or [],
+    }
+    final_errs = _validate_map(merged, allowed_files)
+    if final_errs:
+        raise StageError(f"s0:merge: 合并校验失败: {'; '.join(final_errs[:3])}")
 
     def covered_files(data: dict) -> set[str]:
         files: set[str] = set()
@@ -186,20 +298,6 @@ def build(client: llm.Client, sources: dict[str, str], index: dict, chunks: list
         return files
 
     missing_files = sorted(set(sources) - covered_files(merged))
-    if missing_files:
-        retry_user = (
-            merge_user
-            + f"\n\n上次合并结果没有覆盖这些源码文件：{missing_files}。"
-            + "请重新输出完整 JSON，确保每个源码文件至少出现在一个 functions[].where 或 workflow[].where 中。"
-        )
-        retry = ask_valid(
-            client, _SYSTEM_MERGE, retry_user, tag="merge-cover", raw_dir=raw_dir,
-            stage="s0", validate=validate_map, max_tokens=14000,
-        )
-        retry_missing = sorted(set(sources) - covered_files(retry))
-        if len(retry_missing) <= len(missing_files):
-            merged = retry
-            missing_files = retry_missing
     # normalize
     fns = []
     for f in merged["functions"]:

@@ -54,10 +54,11 @@ _SYSTEM = """你在为一个 Python 项目出修改方案。下面给出全部�
 - type 须与问题类型对应：无用功能（useless_function）只能 delete|rewrite；低价值（low_value）只能 delete|rewrite|merge（按其 action 建议优先）；空耗或浪费（inefficiency）只能 rewrite|merge|tool_or_flow。
 - 删除仍被调用的代码时，把调用点一并列入 targets（先替换、后删除）。
 - 新实现取代旧实现时在原位替换，不并存两套等价实现。
+- 每个 solution 额外给 gain_est：预计净省代码行 k_save（正数=代码变少；删除填删掉的行数，改写变短填正数、变长填负数）、每任务 token 节省比例 t_save_frac（−1 到 1；负数表示更费）、每任务时间节省比例 l_save_frac（−1 到 1；负数表示更慢）、一句话依据 basis。没有把握就填保守值，不涉及就填 0；这只是预测，会单独标记 llm_est。
 - 新工具放 tools/<name>.py，提供 tool_info()（返回含 name/description/input_schema 的 dict）和 tool_function(...)；tools/__init__.py 自动发现模块，不要改注册表；不引入新依赖。
 - 不得改变计算与判定的结果，不得减少对外返回的信息。
 只输出 JSON：
-{"solutions":[{"problem_id":"U1","type":"delete","targets":[{"path":"path.py","symbol":"fn","start":70,"end":98}],"change":"...","contract":"...","why_it_works":"...","generalization":"...","risk":"...","revert_if":"..."}],
+{"solutions":[{"problem_id":"U1","type":"delete","targets":[{"path":"path.py","symbol":"fn","start":70,"end":98}],"change":"...","contract":"...","why_it_works":"...","generalization":"...","risk":"...","revert_if":"...","gain_est":{"k_save":28,"t_save_frac":0.0,"l_save_frac":0.0,"basis":"该函数零调用，删除不影响执行"}}],
  "design_flaws":[{"problem_id":"I7","where":"path.py:120","symptom":"...","root_cause":"...","consequence":"...","evidence":"path.py:120","suggestion":"...","why_not_auto":"..."}]}
 """ + "\n" + REVIEW_METHOD
 
@@ -144,7 +145,25 @@ def _normalize_solution(s: dict) -> dict:
         "replaces": str(s.get("replaces") or "").strip(),
         "risk": str(s.get("risk") or "").strip(),
         "revert_if": str(s.get("revert_if") or "").strip(),
+        "gain_est": _norm_gain(s.get("gain_est")),
     }
+
+
+def _norm_gain(g) -> dict | None:
+    """Normalize optional LLM gain estimate; missing fields are 0; fractions clamp to [-1, 1].
+
+    Negative t_save_frac/l_save_frac mean the rewrite costs more token/time (negative gain).
+    """
+    if not isinstance(g, dict):
+        return None
+    out = {"k_save": as_int(g.get("k_save"), 0), "t_save_frac": 0.0, "l_save_frac": 0.0,
+           "basis": str(g.get("basis") or "").strip(), "source": "llm_est"}
+    for key in ("t_save_frac", "l_save_frac"):
+        try:
+            out[key] = max(-1.0, min(1.0, float(g.get(key) or 0)))
+        except (TypeError, ValueError):
+            out[key] = 0.0
+    return out
 
 
 def _normalize_flaw(f: dict) -> dict:
@@ -209,6 +228,22 @@ def _batch_validate(allowed, convert_flaws: bool = False):
             for key in ("change", "contract", "why_it_works", "generalization"):
                 if not str(s.get(key) or "").strip():
                     errs.append(f"solutions[{i}] 缺 {key}")
+            ge = s.get("gain_est")
+            if ge is not None:
+                if not isinstance(ge, dict):
+                    errs.append(f"solutions[{i}].gain_est 必须是对象")
+                else:
+                    if "k_save" in ge and not is_int_like(ge.get("k_save")):
+                        errs.append(f"solutions[{i}].gain_est.k_save 必须是整数")
+                    for fk in ("t_save_frac", "l_save_frac"):
+                        if fk in ge:
+                            try:
+                                fv = float(ge.get(fk))
+                            except (TypeError, ValueError):
+                                errs.append(f"solutions[{i}].gain_est.{fk} 必须是 -1 到 1 的数")
+                                continue
+                            if not -1.0 <= fv <= 1.0:
+                                errs.append(f"solutions[{i}].gain_est.{fk} 必须在 -1 到 1 之间")
         for i, f in enumerate(flaws):
             if not isinstance(f, dict):
                 errs.append(f"design_flaws[{i}] 不是对象")
@@ -439,6 +474,14 @@ def solutions_markdown(data: dict) -> str:
             flag = " (新文件)" if t.get("new") else f" {t.get('symbol', '')}:{t.get('start', 0)}-{t.get('end', 0)}"
             tg.append(f"{t.get('path', '')}{flag}")
         lines.append("- 目标：" + "；".join(tg))
+        ge = s.get("gain_est")
+        if isinstance(ge, dict):
+            lines.append(
+                f"- 收益估计（llm_est）：净省代码 {ge.get('k_save', 0)} 行，"
+                f"token 节省 {float(ge.get('t_save_frac') or 0):+.0%}，"
+                f"时间节省 {float(ge.get('l_save_frac') or 0):+.0%}"
+                + (f"（{ge.get('basis', '')}）" if ge.get("basis") else "")
+            )
         if s.get("risk"):
             lines.append(f"- 风险：{s['risk']}")
         if s.get("revert_if"):
