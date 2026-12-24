@@ -110,11 +110,12 @@ def hard_evidence(map_data: dict, index: dict) -> list[str]:
 
 
 def order_solutions(solutions: list[dict], priority: dict, map_data: dict) -> list[dict]:
-    """Order solutions by their issue priority: rewrite/modify queue first, then delete queue.
+    """Order solutions by their issue priority: rewrite/modify queue, then delete, then residual.
 
     Matched solutions follow the issue's queue_rank (LLM evidence tier first, then score);
-    unmatched ones go last and rank by tau*block score. Attaches _issue_id, _queue, _block_id,
-    _tau, _prio, _qrank; arrival breaks ties.
+    residual issues (stage two, no S1/S2 evidence) always run last; unmatched ones go after
+    everything and rank by tau*block score. Attaches _issue_id, _queue, _block_id, _tau,
+    _prio, _qrank; arrival breaks ties.
     """
     issues = {str(x.get("issue_id")): x for x in priority.get("issues", []) if isinstance(x, dict)}
     blocks = {str(c.get("block_id")): c for c in priority.get("candidates", []) if isinstance(c, dict)}
@@ -128,8 +129,12 @@ def order_solutions(solutions: list[dict], priority: dict, map_data: dict) -> li
         if issue:
             bid = str(issue.get("block_id") or "")
             # Queue follows what the solution actually does: a rewrite for a delete-issue must
-            # still run before deletes (replacement before deletion).
-            queue = "delete" if str(sol.get("type") or "").lower() == "delete" else "modify"
+            # still run before deletes (replacement before deletion); residual issues keep
+            # their own queue so stage two always runs after stage one.
+            if str(issue.get("queue") or "") == "residual":
+                queue = "residual"
+            else:
+                queue = "delete" if str(sol.get("type") or "").lower() == "delete" else "modify"
             base = float(issue.get("score_base") or 0.0)
             prio = tau * base
             qrank = int(issue.get("queue_rank") or 0)
@@ -147,7 +152,7 @@ def order_solutions(solutions: list[dict], priority: dict, map_data: dict) -> li
         item["_qrank"] = qrank
         item["_arrival"] = i
         out.append(item)
-    qorder = {"modify": 0, "delete": 1, "other": 2}
+    qorder = {"modify": 0, "delete": 1, "residual": 2, "other": 3}
     out.sort(key=lambda x: (qorder.get(str(x.get("_queue")), 2),
                             0 if x.get("_issue_id") else 1,
                             int(x.get("_qrank") or 0),

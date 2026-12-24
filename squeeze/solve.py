@@ -60,7 +60,7 @@ def _norm_sol_type(value) -> str:
             return val
     return s
 
-_SYSTEM = """你在为一个 Python 项目出修改方案。下面给出全部问题索引（只用于避免跨问题冲突）和本批要处理的问题（U*：无用或低价值功能；I*：空耗或浪费）及所在函数全文与调用点源码。
+_SYSTEM = """你在为一个 Python 项目出修改方案。下面给出全部问题索引（只用于避免跨问题冲突）和本批要处理的问题（U*：无用或低价值功能；I*：空耗或浪费；R*：S1/S2 未报问题、留作第二段高强度压缩的整块，规则见末尾专门说明）及所在函数全文与调用点源码。
 每个问题二选一：
 1. 能改：写进 solutions：
    - problem_id、type（delete | rewrite | merge | tool_or_flow）
@@ -73,7 +73,7 @@ _SYSTEM = """你在为一个 Python 项目出修改方案。下面给出全部�
 2. 确实无法在当前仓库内通过改代码解决：写进 design_flaws：problem_id、where、symptom、root_cause、consequence、evidence（file:line）、suggestion、why_not_auto（缺什么：外部接口/数据/设施）。
 规则：
 - 每条问题只能出现在 solutions 或 design_flaws 之一；能在当前仓库内改代码解决，就必须写 solutions。
-- type 须与问题类型对应：无用功能（useless_function）只能 delete|rewrite；若问题带 card_disposition（这是 S2 对整张功能卡的处置：delete=整卡无用可整体删除，rewrite=卡片其余部分仍在使用或仍有价值、整卡保留并改写），它只说明卡片去留，不约束本条问题的方案类型；本条无用函数自身若没有调用点，方案应为 delete。低价值（low_value）只能 delete|rewrite|merge（按其 action 建议优先）；空耗或浪费（inefficiency）只能 rewrite|merge|tool_or_flow；判定恒真或结果无关（noop）只能 delete|rewrite。
+- type 须与问题类型对应：无用功能（useless_function）只能 delete|rewrite；若问题带 card_disposition（这是 S2 对整张功能卡的处置：delete=整卡无用可整体删除，rewrite=卡片其余部分仍在使用或仍有价值、整卡保留并改写），它只说明卡片去留，不约束本条问题的方案类型；本条无用函数自身若没有调用点，方案应为 delete。低价值（low_value）只能 delete|rewrite|merge（按其 action 建议优先）；空耗或浪费（inefficiency）只能 rewrite|merge|tool_or_flow；判定恒真或结果无关（noop）只能 delete|rewrite；第二段剩余块（residual，R*）delete|rewrite|merge|tool_or_flow 均可用。
 - 删除仍被调用的代码时，把调用点一并列入 targets（先替换、后删除）。
 - 新实现取代旧实现时在原位替换，不并存两套等价实现。
 - 每个 solution 额外给 gain_est：gain_kind 必填（code | token | time | resource | none），再填 k_save（预计净省代码行，正数=代码变少；改写变短填正数、变长填负数）、t_save_frac（每任务 token 节省比例，−1 到 1；负数表示更费）、l_save_frac（每任务时间节省比例，−1 到 1；负数表示更慢）、basis（一句话说明怎么估的）。按改动实际省下的东西选 gain_kind：少代码行→code；少发请求或少传上下文→token；少等待或少计算→time；省内存、少复制、少读写磁盘、少起子进程、少重复初始化等折算不成前三样的→resource；确实只有可读性或正确性、没有任何可测节省→none。除 none 外必须给出正数估计：resource 类要折算成等效的 l_save_frac 或 t_save_frac（例如“每轮少一次全量字符串构造，约占单步 CPU 的 0.2%，填 0.002”），不能因为“不是行/token/时间”就填 0；估计可以保守，但不能用 0 代替没把握。
@@ -87,6 +87,13 @@ _SYSTEM = """你在为一个 Python 项目出修改方案。下面给出全部�
 _CONVERT_ADDON = """这一批问题上一轮被记为 design_flaw，但已经给出可执行的 suggestion。
 只要能在当前仓库内通过改代码解决，就必须给出 solutions；不要因为改动跨函数、需要看多处代码或缺少运行时数据就退回 design_flaw。
 确实需要仓库外部接口/协议、新数据或新基础设施时，才保留 design_flaw 并填写 why_not_auto。"""
+
+_RESIDUAL_ADDON = """本批包含第二段问题 R*：S1/S2 没有在这些功能块里发现问题，但为了达到更高的总压缩率，需要在这些块内做高强度压缩（预期可能压坏，压坏的数据也要）。
+- 从整块全部代码出发，尽量压缩代码量：合并重复逻辑、删多余分支与中间层、用更短写法、删去不必要或不可达的实现；可以较激进，但要在 risk / revert_if 写清什么情况下必须回退。
+- targets 必须是块内具体的文件与行区间（symbol 可写函数/类名）；类型 rewrite / merge / tool_or_flow / delete 均可用（整块可删时给 delete）。
+- change/contract/why_it_works/generalization 仍要写；contract 写清改动前后对外接口与行为是否一致，若故意改变行为也写明。
+- gain_est 规则不变（gain_kind 必填，除 none 外给正数估计）。
+- 目标是压缩代码量，不是找 bug；不要因为“没发现具体缺陷”就留空或写 design_flaw，必须给出一个具体的压缩方案。"""
 
 
 def _card_for_where(where: str, cards: list[dict]) -> dict:
@@ -125,7 +132,7 @@ def _problem_scores(findings: dict | None) -> dict[str, dict]:
     return out
 
 
-def _problems(audit_data: dict, findings: dict) -> list[dict]:
+def _problems(audit_data: dict, findings: dict, residuals: list[dict] | None = None) -> list[dict]:
     out: list[dict] = []
     cards_list = [f for f in audit_data.get("functions", []) if isinstance(f, dict)]
     cards = {
@@ -192,6 +199,21 @@ def _problems(audit_data: dict, findings: dict) -> list[dict]:
             "better": it.get("better", ""),
             "severity": it.get("severity", ""),
             "gain": it.get("gain", "unknown"),
+        })
+    for i, r in enumerate(residuals or [], 1):
+        out.append({
+            "problem_id": str(r.get("problem_id") or f"R{i}"),
+            "source": "residual",
+            "kind": "residual",
+            "name": r.get("name", ""),
+            "block_id": r.get("block_id", ""),
+            "layer": r.get("layer", ""),
+            "where": r.get("where", ""),
+            "locs": list(r.get("locs") or []),
+            "k_lines_nb": r.get("k_lines_nb", 0),
+            "visible_tokens_est": r.get("visible_tokens_est", 0),
+            "what": "无 S1/S2 问题记录的剩余块（第二段高强度压缩候选）",
+            "evidence": "无 S1/S2 证据",
         })
     return out
 
@@ -395,8 +417,23 @@ def _ask_batch(
     snippets = []
     for p in problems:
         where = p.get("where", "")
-        sn = context_for(sources, where, radius=60)
-        snippets.append(f"【问题 {p['problem_id']}】\n" + json.dumps(p, ensure_ascii=False, indent=1) + ("\n" + sn if sn else ""))
+        locs = loc_list(p.get("locs") or where)
+        seen: set[str] = set()
+        ctx: list[str] = []
+        total = 0
+        for loc in locs[:10]:
+            if loc in seen:
+                continue
+            seen.add(loc)
+            sn = context_for(sources, loc, radius=60)
+            if not sn or total + len(sn) > 18000:
+                continue
+            ctx.append(sn)
+            total += len(sn)
+        snippets.append(
+            f"【问题 {p['problem_id']}】\n" + json.dumps(p, ensure_ascii=False, indent=1)
+            + ("\n" + "\n".join(ctx) if ctx else "")
+        )
     prefix = ""
     if convert_flaws:
         prefix = (
@@ -412,7 +449,11 @@ def _ask_batch(
         + "\n\n".join(snippets)
         + (f"\n\n附加线索（可选）：{hints}" if hints else "")
     )
-    system = _SYSTEM + ("\n\n" + _CONVERT_ADDON if convert_flaws else "")
+    system = _SYSTEM
+    if convert_flaws:
+        system += "\n\n" + _CONVERT_ADDON
+    if any(str(p.get("kind") or "") == "residual" for p in problems):
+        system += "\n\n" + _RESIDUAL_ADDON
     data = ask_valid(
         client, system, user, tag=tag, raw_dir=raw_dir, stage="s3",
         validate=_batch_validate(allowed, convert_flaws=convert_flaws), max_tokens=12000,
@@ -428,9 +469,14 @@ def build(
     raw_dir: Path,
     hints: str = "",
     batch_size: int = 5,
+    residuals: list[dict] | None = None,
 ) -> dict:
-    """Run S3 batches until every problem has a solution or a recorded design flaw."""
-    problems = _problems(audit_data, findings)
+    """Run S3 batches until every problem has a solution or a recorded design flaw.
+
+    residuals (stage-two blocks without any issue) are appended after S1/S2 problems and
+    answered under the high-compression addon; every problem still needs a solution or flaw.
+    """
+    problems = _problems(audit_data, findings, residuals)
     if not problems:
         return {"solutions": [], "design_flaws": []}
     all_brief = "\n".join(

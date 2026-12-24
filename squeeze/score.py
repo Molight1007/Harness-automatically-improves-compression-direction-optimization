@@ -1,10 +1,10 @@
 """Issue-level evidence ranking for a v3 harness map (pure program, no model calls).
 
 Priority is set by the LLM judgments (S1 verdict, S2 severity and impl_score):
-score = tau * E * impl_weight / (1 + rho), ranked tier-first by E. Delete uses weight 1;
-rewrite uses weight 1 + 0.5*(10-impl_score)/10 from S2. Program-measured K and S3 gain
-estimates are kept as report-only columns and never enter the score.
-Anchors: docs/打分标准与评分细则_定稿v5_20261221.md §3.
+score = tau * E * impl_weight / (1 + rho) + 0.05 * benefit, ranked tier-first by E.
+Stage one covers S1/S2 issues; stage two adds candidate blocks without any issue as
+residual items (E = 0.05, effect = max(block K share, block token share)), always ranked
+after every stage-one issue. Anchors: docs/工具运行说明与伪代码_20261224.md §3.
 """
 
 from __future__ import annotations
@@ -19,7 +19,11 @@ from squeeze import elements, k as kcount
 from squeeze.v3util import NOOP_KINDS, loc_list, parse_loc
 
 LAMBDA = 1.0
-ACTION_WEIGHTS: dict[str, float] = {"delete": 1.0, "rewrite": 0.85, "merge": 1.0, "tool_or_flow": 1.0}
+ACTION_WEIGHTS: dict[str, float] = {
+    "delete": 1.0, "rewrite": 0.85, "merge": 1.0, "tool_or_flow": 1.0, "compress": 1.0,
+}
+BENEFIT_WEIGHT = 0.05   # coefficient of the effect score added to every item
+RESIDUAL_E = 0.05       # no-evidence tier for stage-two residual blocks
 GOALS = ("k", "cost", "mix")
 
 RISK_WEIGHTS: dict[str, dict[str, float]] = {
@@ -339,40 +343,12 @@ def _match_block(locs: list[str], blocks: list[dict], spans_by_block: dict[str, 
     return best
 
 
-def build_priority(
+def _candidate_blocks(
     map_data: dict,
-    root: Path | None = None,
-    baselines: dict | None = None,
-    audit: dict | None = None,
-    findings: dict | None = None,
-    goal: str = "mix",
-    alpha: float = 0.5,
-    gains: dict | None = None,
-    hard_ids: set[str] | list[str] | None = None,
-    costs: dict | None = None,
-    metrics: dict | None = None,
-) -> dict:
-    """Rank S1/S2 issues, not blocks; no-evidence blocks stay unassessed.
-
-    Priority comes from the LLM judgments: evidence E is S1's verdict for useless items and
-    S2's severity for inefficiency items (hard unreachable blocks = 1.0), and ranking is
-    tier-first by E. Within a tier score = tau * E * impl_weight / (1 + rho), where the rewrite
-    weight is 1 + 0.5*(10-impl_score)/10 from S2 and deletes stay at 1.0. Program-measured K,
-    measured waste and S3 gain estimates are report-only fields (benefit/benefit_source) and
-    never enter the score. S1 useless items always stay in the delete queue; S2's card-level
-    disposition is recorded as card_disposition and never flips the item's action. Issues
-    inside protected blocks or outside every block are listed in excluded_issues.
-    """
-    goal = str(goal or "mix").lower()
-    goal = goal if goal in GOALS else "mix"
-    baselines = dict(baselines or {})
-    gain_map = {str(k): v for k, v in (gains or {}).items() if isinstance(v, dict)}
-    metric_map = {str(k): v for k, v in (metrics or {}).items() if isinstance(v, dict)}
-    hard_set = {str(x) for x in (hard_ids or set())}
+) -> tuple[list[dict], list[dict], dict[str, dict], dict[str, list[tuple[str, int, int]]]]:
+    """Split map blocks into candidate blocks (scored), excluded blocks and atom spans per block."""
     by_id = {a["id"]: a for a in map_data.get("atoms", [])}
     blocks = map_data.get("blocks", [])
-    tests_text = _read_tests_text(root)
-
     spans_by_block = {str(b.get("id")): _atom_ranges(b, by_id) for b in blocks}
     cand_blocks: list[dict] = []
     excluded: list[dict] = []
@@ -392,7 +368,97 @@ def build_priority(
             skipped_blocks[str(b.get("id"))] = entry
             continue
         cand_blocks.append(b)
-    skip_blocks = [b for b in blocks if str(b.get("id")) in skipped_blocks]
+    return cand_blocks, excluded, skipped_blocks, spans_by_block
+
+
+def _block_locs(block: dict, by_id: dict[str, dict]) -> list[str]:
+    """Location strings of a block's atoms (sorted, capped at 12)."""
+    locs: list[str] = []
+    for aid in block.get("atom_ids", []):
+        atom = by_id.get(aid)
+        if not isinstance(atom, dict):
+            continue
+        path = str(atom.get("path") or "")
+        for rng in atom.get("ranges") or []:
+            try:
+                s, e = int(rng[0]), int(rng[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            loc = f"{path}:{s}-{max(s, e)}"
+            if loc not in locs:
+                locs.append(loc)
+    locs.sort()
+    return locs[:12]
+
+
+def residual_blocks(map_data: dict, audit: dict | None = None, findings: dict | None = None) -> list[dict]:
+    """Candidate blocks with no S1/S2 issue and positive size: stage-two high-compression items.
+
+    Block order is the map order; ids are R1..Rn. Blocks with K=0 and no visible token are skipped.
+    """
+    by_id = {a["id"]: a for a in map_data.get("atoms", [])}
+    cand_blocks, _excluded, _skipped, spans = _candidate_blocks(map_data)
+    covered: set[str] = set()
+    for r in _collect_raw(audit, findings):
+        mb = _match_block(loc_list(r["where"]), cand_blocks, spans)
+        if mb is not None:
+            covered.add(str(mb.get("id")))
+    out: list[dict] = []
+    for b in cand_blocks:
+        bid = str(b.get("id"))
+        if bid in covered:
+            continue
+        feat = b.get("features", {}) or {}
+        k = int(feat.get("k_lines_nb") or 0)
+        tok = int(feat.get("visible_tokens_est") or 0)
+        if k <= 0 and tok <= 0:
+            continue
+        locs = _block_locs(b, by_id)
+        out.append({
+            "problem_id": f"R{len(out) + 1}", "block_id": bid, "name": b.get("name", ""),
+            "layer": b.get("layer", ""), "where": locs[0] if locs else "",
+            "locs": locs, "k_lines_nb": k, "visible_tokens_est": tok,
+        })
+    return out
+
+
+def build_priority(
+    map_data: dict,
+    root: Path | None = None,
+    baselines: dict | None = None,
+    audit: dict | None = None,
+    findings: dict | None = None,
+    goal: str = "mix",
+    alpha: float = 0.5,
+    gains: dict | None = None,
+    hard_ids: set[str] | list[str] | None = None,
+    costs: dict | None = None,
+    metrics: dict | None = None,
+    residuals: list[dict] | None = None,
+) -> dict:
+    """Rank S1/S2 issues first, then residual blocks without any issue (stage two).
+
+    Stage one: tier by LLM evidence E (S1 verdict / S2 severity, hard unreachable blocks = 1.0);
+    within a tier score = tau * E * impl_weight / (1 + rho) + 0.05 * benefit. Rewrite weight is
+    1 + 0.5*(10-impl_score)/10; deletes stay at 1.0; benefit is the report/stage effect score
+    (delete = measured K share, rewrite = measured waste or S3 estimate).
+    Stage two: candidate blocks with no S1/S2 issue and K or visible tokens > 0 become residual
+    issues (E = 0.05, action compress, tau = 1, impl_weight = 1, benefit = max(K share, token
+    share)); their score is always below every stage-one issue. S1 useless items always stay in
+    the delete queue; S2's card-level disposition is only recorded. Issues inside protected
+    blocks or outside every block are listed in excluded_issues.
+    """
+    goal = str(goal or "mix").lower()
+    goal = goal if goal in GOALS else "mix"
+    baselines = dict(baselines or {})
+    gain_map = {str(k): v for k, v in (gains or {}).items() if isinstance(v, dict)}
+    metric_map = {str(k): v for k, v in (metrics or {}).items() if isinstance(v, dict)}
+    hard_set = {str(x) for x in (hard_ids or set())}
+    by_id = {a["id"]: a for a in map_data.get("atoms", [])}
+    tests_text = _read_tests_text(root)
+
+    cand_blocks, excluded, skipped_blocks, spans_by_block = _candidate_blocks(map_data)
+    skip_blocks = [b for b in map_data.get("blocks", []) if str(b.get("id")) in skipped_blocks]
 
     total_k = sum(int(b.get("features", {}).get("k_lines_nb") or 0) for b in cand_blocks)
     total_t = sum(int(b.get("features", {}).get("visible_tokens_est") or 0) for b in cand_blocks)
@@ -490,25 +556,63 @@ def build_priority(
             "block_id": bid, "layer": layer,
             "rho": rho, "risk_parts": risk_parts, "target_k": target_k,
             "k_measured": bool(k_ok), "benefit": round(benefit, 6), "benefit_source": benefit_source,
-            "benefit_note": "仅报告参考，不参与排序",
             "impl_score": impl_score, "impl_weight": impl_weight,
             "card_disposition": card_disposition,
-            "score_base": round(score_base, 6), "score": round(tau * score_base, 6),
+            "score_base": round(score_base, 6),
+            "score": round(tau * score_base + BENEFIT_WEIGHT * benefit, 6),
+            "residual": False,
             "_arrival": idx,
+        })
+
+    res_list = residuals if residuals is not None else residual_blocks(map_data, audit, findings)
+    by_block_id = {str(b.get("id")): b for b in cand_blocks}
+    for rb in res_list:
+        bid = str(rb.get("block_id") or "")
+        if bid not in by_block_id:
+            continue
+        feat = by_block_id[bid].get("features", {}) or {}
+        k = int(rb.get("k_lines_nb") or feat.get("k_lines_nb") or 0)
+        tok = int(rb.get("visible_tokens_est") or feat.get("visible_tokens_est") or 0)
+        rho, risk_parts = risk_by_block.get(bid, (0.05, {}))
+        benefit = _clip(max(
+            k / k_base if k_base > 0 else 0.0,
+            tok / total_t if total_t > 0 else 0.0,
+        ))
+        ev = RESIDUAL_E
+        tau = ACTION_WEIGHTS["compress"]
+        base = ev / (1.0 + LAMBDA * rho)
+        issues.append({
+            "issue_id": str(rb.get("problem_id") or f"R{len(issues) + 1}"),
+            "kind": "no_evidence", "verdict": "residual", "source": "residual", "severity": "",
+            "where": str(rb.get("where") or ""), "name": str(rb.get("name") or ""),
+            "evidence": "无 S1/S2 问题记录：第二段高强度压缩候选",
+            "evidence_weight": ev, "evidence_basis": "无 S1/S2 证据（第二段）",
+            "action": "compress", "tau": tau, "queue": "residual",
+            "block_id": bid, "layer": str(by_block_id[bid].get("layer") or ""),
+            "rho": rho, "risk_parts": risk_parts, "target_k": k,
+            "visible_tokens_est": tok,
+            "k_measured": False, "benefit": round(benefit, 6), "benefit_source": "block_share",
+            "impl_score": None, "impl_weight": 1.0, "card_disposition": "",
+            "score_base": round(base, 6),
+            "score": round(tau * base + BENEFIT_WEIGHT * benefit, 6),
+            "residual": True,
+            "_arrival": len(raw) + len(issues),
         })
 
     def _queue_key(x: dict) -> tuple:
         return (-x["evidence_weight"], -x["score"], x["rho"], x["_arrival"])
 
-    for q in ("delete", "modify"):
+    for q in ("delete", "modify", "residual"):
         qrows = sorted((x for x in issues if x["queue"] == q), key=_queue_key)
         for i, x in enumerate(qrows, 1):
             x["queue_rank"] = i
-    issues.sort(key=lambda x: (0 if x["queue"] == "delete" else 1, x["queue_rank"]))
+    q_order = {"delete": 0, "modify": 1, "residual": 2}
+    issues.sort(key=lambda x: (q_order.get(x["queue"], 3), x["queue_rank"]))
     for i, x in enumerate(issues, 1):
         x["rank"] = i
+    a_order = {"modify": 0, "delete": 1, "residual": 2}
     apply_seq = sorted(
-        issues, key=lambda x: (0 if x["queue"] == "modify" else 1, x["queue_rank"], x["_arrival"]),
+        issues, key=lambda x: (a_order.get(x["queue"], 3), x["queue_rank"], x["_arrival"]),
     )
     for i, x in enumerate(apply_seq, 1):
         x["apply_order"] = i
@@ -531,7 +635,7 @@ def build_priority(
         }
         if not bid_issues:
             unassessed.append({**base, "status": "unassessed",
-                               "reason": "无 S1/S2 审查证据：不参与排序，不按块大小兜底"})
+                               "reason": "无 S1/S2 证据且无 K/可见 token 可压：不参与排序"})
             continue
         best = bid_issues[0]
         ranked_blocks.append({
@@ -564,8 +668,10 @@ def build_priority(
         },
         "risk_weights": RISK_WEIGHTS,
         "normalization": modes,
-        "queue_policy": "排序：删除队列在前、改写队列在后（队列内先按 LLM 证据档位 E 再按分数）；应用：改写先于删除（先替换后删除），按队列名次",
-        "notes": "只排有 S1/S2 证据的问题；优先级由大模型判定决定——先按证据档位 E 分档（S1 verdict：superseded/unreachable 0.90、unwired 0.80、low_value 0.55；S2 严重度：high 1.00、medium 0.60、low 0.30；整块硬证据 1.00），档内按 score=tau*E*impl_weight/(1+rho)（改写队 impl_weight=1+0.5*(10-impl_score)/10，删除队恒 1）；实测 K、收益估计与 S3 收益只作报告参考，不参与分数与名次；S1 无用条目恒进删除队，S2 卡片级 disposition 只记为 card_disposition；无证据块列 unassessed；保护块/块外问题进 excluded_issues",
+        "benefit_weight": BENEFIT_WEIGHT,
+        "residual_tier": RESIDUAL_E,
+        "queue_policy": "排序：删除队列 → 改写队列 → 第二段无证据块（各自队列内先按证据档位 E 再按分数）；应用：改写先于删除，第二段最后（先替换后删除）",
+        "notes": "第一段优先级由大模型判定主导——先按证据档位 E 分档（S1 verdict：superseded/unreachable 0.90、unwired 0.80、low_value 0.55；S2 严重度：high 1.00、medium 0.60、low 0.30；整块硬证据 1.00），档内按 score=tau*E*impl_weight/(1+rho)+0.05*效果分（改写队 impl_weight=1+0.5*(10-impl_score)/10，删除队恒 1；效果分：删除=实测K/基线K，改写=实测浪费或S3估计）；第二段是无任何 S1/S2 问题的剩余块（K>0 或可见 token>0），档位 0.05、动作 compress(tau=1)、impl_weight=1、效果分=max(块K/基线K, 块可见token/总token)，与第一段共用同一公式且分数必低于第一段最低分；S1 无用条目恒进删除队，S2 卡片级 disposition 只记为 card_disposition；无内容的无证据块列 unassessed；保护块/块外问题进 excluded_issues",
     }
     ranking = [[x["issue_id"], x["queue"], x["score"], x["rank"], x["apply_order"]] for x in issues]
     freeze_src = json.dumps(
@@ -578,8 +684,8 @@ def build_priority(
     for x in issues:
         x.pop("_arrival", None)
     return {
-        "schema": "priority_v6",
-        "formula": "issue-level: tiers by LLM evidence E (S1 verdict: hard 1.0, superseded/unreachable 0.9, unwired 0.8, low_value 0.55; S2 severity: high 1.0, medium 0.6, low 0.3), within tier score = tau * E * impl_weight / (1+rho); delete impl_weight=1, rewrite impl_weight=1+0.5*(10-impl_score)/10; measured K and S3 gains are report-only",
+        "schema": "priority_v7",
+        "formula": "score = tau * E * impl_weight / (1+rho) + 0.05 * benefit; stage one tiers by LLM evidence E (S1 verdict: hard 1.0, superseded/unreachable 0.9, unwired 0.8, low_value 0.55; S2 severity: high 1.0, medium 0.6, low 0.3), delete impl_weight=1, rewrite impl_weight=1+0.5*(10-impl_score)/10, benefit = measured K share (delete) or measured waste/S3 gain (rewrite); stage two (blocks with no issue, K>0 or tokens>0, queue=residual): E=0.05, tau=1, impl_weight=1, benefit=max(block K share, block token share), always below stage one",
         "harness": {
             "map_hash": map_data.get("map_hash", ""),
             "k_before": map_data.get("audit", {}).get("k_total", 0),
@@ -600,19 +706,23 @@ def markdown(data: dict) -> str:
     h = data.get("harness", {})
     p = data.get("params", {})
     lines = [
-        "# 压缩问题排序（v6，大模型判定主导）", "",
+        "# 压缩问题排序（v7：大模型判定主导 + 低权效果分 + 第二段无证据块）", "",
         f"- 规则：`{data.get('formula', '')}`",
         f"- map_hash：`{h.get('map_hash', '')}`　priority_hash：`{data.get('freeze', {}).get('priority_hash', '')}`",
-        f"- 目标：{p.get('goal', 'mix')}　λ={p.get('lambda', LAMBDA)}　{p.get('queue_policy', '')}",
+        f"- 目标：{p.get('goal', 'mix')}　λ={p.get('lambda', LAMBDA)}　效果分系数={p.get('benefit_weight', BENEFIT_WEIGHT)}　{p.get('queue_policy', '')}",
         f"- 证据档位 E：S1 verdict（superseded/unreachable {EVIDENCE_WEIGHTS['superseded']}，"
         f"unwired {EVIDENCE_WEIGHTS['unwired']}，low_value {EVIDENCE_WEIGHTS['low_value']}）；"
         f"S2 严重度（high {SEVERITY_WEIGHTS['high']}，medium {SEVERITY_WEIGHTS['medium']}，"
-        f"low {SEVERITY_WEIGHTS['low']}）；整块硬证据 {EVIDENCE_WEIGHTS['hard']}",
+        f"low {SEVERITY_WEIGHTS['low']}）；整块硬证据 {EVIDENCE_WEIGHTS['hard']}；"
+        f"第二段无证据档 {p.get('residual_tier', RESIDUAL_E)}",
         f"- k_before={h.get('k_before')}，候选块 K 合计={h.get('candidate_k_total')}，"
         f"候选可见 token 估算合计={h.get('candidate_tokens_est_total')}",
-        f"- 已排序问题 {len(data.get('issues', []))} 条；未参与排序问题 {len(data.get('excluded_issues', []))} 条；"
+        f"- 已排序问题 {len(data.get('issues', []))} 条（其中第二段无证据块 "
+        f"{sum(1 for x in data.get('issues', []) if x.get('queue') == 'residual')} 条）；"
+        f"未参与排序问题 {len(data.get('excluded_issues', []))} 条；"
         f"未评估块 {len(data.get('unassessed', []))} 个；保护/排除块 {len(data.get('excluded', []))} 个",
-        "- 先按证据档位 E 分档，档内按分数（τ×E×实现权重÷(1+ρ)）；实测K与收益仅为报告参考，不参与排序",
+        "- 第一段先按证据档位 E 分档，档内按分数 = τ×E×质量权重÷(1+ρ) + 0.05×效果分；"
+        "第二段为无 S1/S2 问题的剩余块，只用于把压缩延伸到 S1/S2 之外，分数必低于第一段",
         "",
     ]
     for q, title in (("delete", "删除队列（无用/被取代/判定无效）"), ("modify", "改写队列（低效/重复/空耗）")):
@@ -621,7 +731,7 @@ def markdown(data: dict) -> str:
             continue
         lines += [
             f"## {title}", "",
-            "| 队列名次 | 问题 | 动作 | 类型/判定 | 位置 | 块 | 严重度 | 证据E | 质量分 | 权重 | ρ | 分数 | 实测K(参考) | 收益(参考) | 卡处置 | 依据 |",
+            "| 队列名次 | 问题 | 动作 | 类型/判定 | 位置 | 块 | 严重度 | 证据E | 质量分 | 权重 | ρ | 分数 | 实测K | 效果分 | 卡处置 | 依据 |",
             "|---:|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|",
         ]
         for x in sorted(rows, key=lambda y: y.get("queue_rank", 0)):
@@ -634,6 +744,20 @@ def markdown(data: dict) -> str:
                 f"{x.get('score')} | {x.get('target_k')} | "
                 f"{x.get('benefit')}（{x.get('benefit_source')}） | "
                 f"{x.get('card_disposition') or '-'} | {x.get('evidence_basis')} |"
+            )
+        lines.append("")
+    residual_rows = [x for x in data.get("issues", []) if x.get("queue") == "residual"]
+    if residual_rows:
+        lines += [
+            "## 第二段：无 S1/S2 证据的剩余块（高强度压缩候选，按效果分排序）", "",
+            "| 队列名次 | 问题 | 块 | 层 | 范围 | K | 可见token | 效果分 | ρ | 分数 |",
+            "|---:|---|---|---|---|---:|---:|---:|---:|---:|",
+        ]
+        for x in sorted(residual_rows, key=lambda y: y.get("queue_rank", 0)):
+            lines.append(
+                f"| {x.get('queue_rank')} | {x.get('issue_id')} | {x.get('block_id')} {x.get('name', '')} | "
+                f"{x.get('layer')} | {x.get('where')} | {x.get('target_k')} | "
+                f"{x.get('visible_tokens_est', '-')} | {x.get('benefit')} | {x.get('rho')} | {x.get('score')} |"
             )
         lines.append("")
     if data.get("unassessed"):

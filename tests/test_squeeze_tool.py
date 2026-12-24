@@ -1040,6 +1040,28 @@ def test_problem_carries_impl_score_and_card_disposition():
     assert i["impl_score"] == 3 and i["severity"] == "high"
 
 
+def test_solve_residual_problems_use_high_compression_addon(tmp_path):
+    sources = {"a.py": "def f():\n    return 1\n", "b.py": "def g():\n    return 2\n"}
+    residuals = [
+        {"problem_id": "R1", "block_id": "B02", "name": "block b", "layer": "L3",
+         "where": "b.py:1-2", "locs": ["b.py:1-2"], "k_lines_nb": 2, "visible_tokens_est": 5},
+    ]
+    probs = solve._problems({"functions": [], "useless": [], "low_value": []}, {}, residuals)
+    r = next(p for p in probs if p["problem_id"] == "R1")
+    assert r["kind"] == "residual" and r["locs"] == ["b.py:1-2"] and r["where"] == "b.py:1-2"
+    v = solve._batch_validate({"R1": {"kind": "residual"}})
+    base = {"problem_id": "R1", "type": "rewrite",
+            "targets": [{"path": "b.py", "symbol": "g", "start": 1, "end": 2}],
+            "change": "c", "contract": "same", "why_it_works": "w", "generalization": "g"}
+    assert v({"solutions": [base], "design_flaws": []}) == []
+    assert v({"solutions": [dict(base, type="delete")], "design_flaws": []}) == []
+    valid = json.dumps({"solutions": [base], "design_flaws": []}, ensure_ascii=False)
+    client = _SeqClient([valid])
+    out = solve.build(client, {"functions": [], "useless": [], "low_value": []}, {}, sources,
+                      tmp_path, residuals=residuals)
+    assert [s["problem_id"] for s in out["solutions"]] == ["R1"]
+
+
 def test_solve_accepts_type_alias():
     v = solve._batch_validate({"U1": "useless_function"})
     sol = {

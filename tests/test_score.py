@@ -61,14 +61,54 @@ def _loop_k():
     return kcount.count_lines_nb(seg)
 
 
-def test_no_evidence_blocks_are_unassessed_not_scored(tmp_path):
+def test_no_issue_blocks_become_stage_two_residual_items(tmp_path):
     data = score.build_priority(_map(), root=_root(tmp_path))
-    assert data["issues"] == [] and data["candidates"] == []
-    assert {b["block_id"] for b in data["unassessed"]} == {"B01", "B02", "B04"}
-    assert all("score" not in b for b in data["unassessed"])
+    assert data["schema"] == "priority_v7" and data["unassessed"] == []
+    issues = data["issues"]
+    assert [x["issue_id"] for x in issues] == ["R1", "R2", "R3"]
+    assert all(x["queue"] == "residual" and x["action"] == "compress" for x in issues)
+    r = {x["block_id"]: x for x in issues}
+    assert r["B01"]["evidence_weight"] == 0.05 and r["B01"]["impl_weight"] == 1.0
+    assert abs(r["B01"]["benefit"] - max(3 / 32, 1000 / 3000)) < 1e-6
+    assert abs(r["B02"]["benefit"] - max(21 / 32, 2000 / 3000)) < 1e-6
+    expect = round(0.05 * 1.0 / (1 + r["B02"]["rho"]) + 0.05 * r["B02"]["benefit"], 6)
+    assert abs(r["B02"]["score"] - expect) < 1e-6
+    ranked = sorted(issues, key=lambda x: x["queue_rank"])
+    assert [x["queue_rank"] for x in ranked] == [1, 2, 3]
+    assert [x["score"] for x in ranked] == sorted((x["score"] for x in ranked), reverse=True)
     assert any(e["block_id"] == "B03" for e in data["excluded"])
     assert data["params"]["normalization"]["k"] == "unmeasured"
-    assert data["params"]["queue_policy"].startswith("排序：删除队列在前")
+    assert data["params"]["benefit_weight"] == 0.05 and data["params"]["residual_tier"] == 0.05
+    assert data["params"]["queue_policy"].startswith("排序：删除队列")
+    md = score.markdown(data)
+    assert "第二段" in md and "R1" in md
+
+
+def test_residual_skips_blocks_with_issues_and_zero_size_blocks(tmp_path):
+    m = _map()
+    m["atoms"].append({"id": "a9", "path": "tools/t.py", "symbol": "empty", "kind": "function",
+                       "ranges": [[1, 1]], "k_lines_nb": 0, "protected": False})
+    m["blocks"].append({"id": "B09", "name": "empty", "layer": "L4", "status": "candidate",
+                        "atom_ids": ["a9"], "features": {"k_lines_nb": 0, "visible_tokens_est": 0,
+                                                         "static_ref_blocks": 0, "static_mentions": 0}})
+    findings = {"inefficiencies": [{"id": "I1", "kind": "costly", "where": "tools/t.py:10-30",
+                                   "what": "x", "why": "y"}]}
+    data = score.build_priority(m, root=_root(tmp_path), findings=findings)
+    residual = [x["block_id"] for x in data["issues"] if x["queue"] == "residual"]
+    assert "B02" not in residual and residual == ["B01", "B04"]
+    assert [b["block_id"] for b in data["unassessed"]] == ["B09"]
+
+
+def test_residual_items_always_rank_below_stage_one(tmp_path):
+    findings = {"inefficiencies": [{"id": "I1", "kind": "costly", "severity": "low",
+                                   "where": "tools/t.py:10-30", "what": "x", "why": "y"}]}
+    data = score.build_priority(_map(), root=_root(tmp_path), findings=findings)
+    real = [x for x in data["issues"] if x["queue"] != "residual"]
+    res = [x for x in data["issues"] if x["queue"] == "residual"]
+    assert real[0]["issue_id"] == "I1" and real[0]["rank"] == 1
+    assert min(x["score"] for x in real) > max(x["score"] for x in res)
+    assert min(x["rank"] for x in res) > max(x["rank"] for x in real)
+    assert min(x["apply_order"] for x in res) > max(x["apply_order"] for x in real)
 
 
 def test_useless_delete_uses_program_measured_k(tmp_path):
@@ -81,7 +121,7 @@ def test_useless_delete_uses_program_measured_k(tmp_path):
     assert x["block_id"] == "B04"
     assert x["target_k"] == _loop_k() and x["benefit_source"] == "program_k"
     assert abs(x["benefit"] - _loop_k() / 32) < 1e-6
-    expect = round(x["tau"] * x["evidence_weight"] * x["impl_weight"] / (1 + x["rho"]), 6)
+    expect = round(x["tau"] * x["evidence_weight"] * x["impl_weight"] / (1 + x["rho"]) + 0.05 * x["benefit"], 6)
     assert abs(x["score"] - expect) < 1e-6 and x["score"] > 0
     assert x["rank"] == 1 and x["queue_rank"] == 1
     assert data["candidates"][0]["block_id"] == "B04" and data["candidates"][0]["best_issue"] == "U1"
@@ -96,26 +136,29 @@ def test_rewrite_without_measure_has_zero_benefit_but_llm_evidence_score(tmp_pat
     assert x["evidence_weight"] == 0.60 and "severity=medium" in x["evidence_basis"]
     assert x["benefit"] == 0.0 and x["benefit_source"] == "unmeasured"
     assert x["score"] > 0 and x["evidence"] == "x"
-    assert {b["block_id"] for b in data["unassessed"]} == {"B01", "B04"}
+    assert {b["block_id"] for b in data["issues"] if b["queue"] == "residual"} == {"B01", "B04"}
 
 
-def test_rewrite_benefit_is_report_only_not_used_for_score(tmp_path):
+def test_effect_weight_adds_small_benefit_term(tmp_path):
     findings = {"inefficiencies": [
         {"id": "I1", "kind": "costly", "where": "tools/t.py:10-20", "what": "x", "why": "y"},
         {"id": "I2", "kind": "duplicate", "where": "tools/t.py:21-30", "what": "x", "why": "y"},
     ]}
     root = _root(tmp_path)
     est = score.build_priority(_map(), root=root, findings=findings,
-                               gains={"B02": {"t_save_frac": 0.2, "l_save_frac": 0.1}})
-    i1, i2 = sorted(est["issues"], key=lambda z: z["issue_id"])
-    assert i1["benefit_source"] == "llm_est" and abs(i1["benefit"] - 0.1) < 1e-6
-    assert abs(i2["benefit"] - 0.1) < 1e-6
-    assert i1["score"] == i2["score"]  # same LLM evidence/impl, same rho: gain never scores
+                               gains={"I1": {"t_save_frac": 0.4, "l_save_frac": 0.0},
+                                      "I2": {"t_save_frac": 0.0, "l_save_frac": 0.0}})
+    i1 = next(z for z in est["issues"] if z["issue_id"] == "I1")
+    i2 = next(z for z in est["issues"] if z["issue_id"] == "I2")
+    assert i1["benefit_source"] == "llm_est" and abs(i1["benefit"] - 0.4) < 1e-6
+    assert i2["benefit"] == 0.0 and i2["benefit_source"] == "unmeasured"
+    assert abs((i1["score"] - i2["score"]) - 0.05 * 0.4) < 1e-6
+    assert i1["queue_rank"] == 1 and i2["queue_rank"] == 2
     meas = score.build_priority(_map(), root=root, findings=findings,
                                 metrics={"I1": {"waste_frac": 0.5}})
     m1 = next(z for z in meas["issues"] if z["issue_id"] == "I1")
     assert m1["benefit_source"] == "measured_waste" and m1["benefit"] == 0.5
-    assert m1["score"] == i1["score"]
+    assert abs((m1["score"] - i1["score"]) - 0.05 * 0.1) < 1e-6
 
 
 def test_always_true_kind_takes_severity_evidence_and_goes_delete(tmp_path):
@@ -160,7 +203,7 @@ def test_llm_severity_tiers_beat_gain_and_impl_score_orders_within_tier(tmp_path
     data = score.build_priority(_map(), root=_root(tmp_path), findings=findings, gains=gains)
     order = [x["issue_id"] for x in sorted(data["issues"], key=lambda z: z["queue_rank"])]
     assert order == ["I2", "I1", "I3"]  # high > medium > low; huge gain on I1 does not lift it
-    ws = {x["issue_id"]: x["evidence_weight"] for x in data["issues"]}
+    ws = {x["issue_id"]: x["evidence_weight"] for x in data["issues"] if x["queue"] == "modify"}
     assert ws == {"I2": 1.00, "I1": 0.60, "I3": 0.30}
 
 
@@ -175,12 +218,13 @@ def test_llm_impl_score_orders_rewrites_within_same_severity(tmp_path):
          "where": "tools/t.py:21-30", "what": "x", "why": "y"},
     ]}
     data = score.build_priority(_map(), root=_root(tmp_path), findings=findings)
-    order = [x["issue_id"] for x in sorted(data["issues"], key=lambda z: z["queue_rank"])]
+    order = [x["issue_id"] for x in sorted(data["issues"], key=lambda z: z["queue_rank"])
+             if x["queue"] == "modify"]
     assert order == ["I1", "I2"]
     i1 = next(x for x in data["issues"] if x["issue_id"] == "I1")
     i2 = next(x for x in data["issues"] if x["issue_id"] == "I2")
     assert i1["impl_weight"] == 1.4 and i2["impl_weight"] == 1.05 and i1["score"] > i2["score"]
-    assert i1["score"] == round(0.85 * 0.6 * 1.4 / (1 + i1["rho"]), 6)
+    assert abs(i1["score"] - (0.85 * 0.6 * 1.4 / (1 + i1["rho"]) + 0.05 * i1["benefit"])) < 1e-5
 
 
 
@@ -189,13 +233,15 @@ def test_delete_queue_listed_before_modify_and_apply_order_is_modify_first(tmp_p
     findings = {"inefficiencies": [{"id": "I1", "kind": "costly", "where": "tools/t.py:10-30",
                                    "what": "x", "why": "y"}]}
     data = score.build_priority(_map(), root=_root(tmp_path), audit=audit, findings=findings)
-    assert [x["issue_id"] for x in data["issues"]] == ["U1", "I1"]
+    ids = [x["issue_id"] for x in data["issues"]]
+    assert ids[:2] == ["U1", "I1"] and all(x["queue"] == "residual" for x in data["issues"][2:])
     assert data["issues"][0]["rank"] == 1 and data["issues"][1]["rank"] == 2
     i1 = next(x for x in data["issues"] if x["issue_id"] == "I1")
     u1 = next(x for x in data["issues"] if x["issue_id"] == "U1")
     assert i1["apply_order"] == 1 and u1["apply_order"] == 2
+    assert min(x["apply_order"] for x in data["issues"] if x["queue"] == "residual") > 2
     md = score.markdown(data)
-    assert "删除队列" in md and "改写队列" in md
+    assert "删除队列" in md and "改写队列" in md and "第二段" in md
 
 
 def test_indented_method_where_is_measurable(tmp_path):
@@ -267,9 +313,9 @@ def test_rewrite_uses_own_issue_gain_but_gain_is_report_only(tmp_path):
                                       "I2": {"t_save_frac": 0.0, "l_save_frac": 0.0},
                                       "B02": {"t_save_frac": 0.3}})
     i1, i2 = sorted(est["issues"], key=lambda z: z["issue_id"])
-    assert abs(i1["benefit"] - 0.05) < 1e-6 and i1["benefit_source"] == "llm_est"
+    assert i1["benefit_source"] == "llm_est" and abs(i1["benefit"] - 0.05) < 1e-6
     assert i2["benefit"] == 0.0 and i2["benefit_source"] == "unmeasured"
-    assert i1["score"] == i2["score"]  # same LLM evidence: gain never changes the score
+    assert abs((i1["score"] - i2["score"]) - 0.05 * 0.05) < 1e-6
     assert i1["queue_rank"] == 1 and i2["queue_rank"] == 2
 
 
@@ -323,7 +369,7 @@ def test_issues_in_protected_blocks_or_unmapped_are_excluded_not_scored(tmp_path
     ]}
     root = _root(tmp_path)
     data = score.build_priority(_map(), root=root, audit=audit, findings=findings)
-    assert [x["issue_id"] for x in data["issues"]] == ["I1"]
+    assert [x["issue_id"] for x in data["issues"] if x["queue"] != "residual"] == ["I1"]
     dropped = {x["issue_id"]: x for x in data["excluded_issues"]}
     assert set(dropped) == {"U1", "I2"}
     assert "B03" in dropped["U1"]["reason"] and "保护" in dropped["U1"]["reason"]

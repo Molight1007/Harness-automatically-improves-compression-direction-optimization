@@ -86,7 +86,7 @@ def test_solution_tau_applied_once_not_squared():
     pri = score.build_priority(m, findings=findings, metrics={"I1": {"waste_frac": 0.4}})
     issue = next(x for x in pri["issues"] if x["issue_id"] == "I1")
     assert issue["action"] == "rewrite" and issue["tau"] == 0.85
-    assert abs(issue["score"] - 0.85 * issue["score_base"]) < 1e-6
+    assert abs(issue["score"] - (0.85 * issue["score_base"] + 0.05 * issue["benefit"])) < 1e-6
     sols = [
         {"problem_id": "I1", "type": "rewrite",
          "targets": [{"path": "coding_agent.py", "symbol": "loop", "start": 5, "end": 10}]},
@@ -119,6 +119,28 @@ def test_rewrite_solution_for_delete_issue_still_runs_before_deletes():
     ordered = budget.order_solutions(sols, pri, m)
     assert [x["type"] for x in ordered] == ["rewrite", "delete"]
     assert ordered[0]["_queue"] == "modify" and ordered[1]["_queue"] == "delete"
+
+
+def test_residual_stage_two_solutions_run_after_stage_one():
+    m = _map()
+    audit = {"useless": [{"id": "U1", "name": "system_prompt", "where": "prompts/p.py:1-3",
+                          "verdict": "unwired"}]}
+    findings = {"inefficiencies": [{"id": "I1", "kind": "costly", "where": "coding_agent.py:5-10",
+                                    "what": "x", "why": "y"}]}
+    pri = score.build_priority(m, audit=audit, findings=findings,
+                               metrics={"I1": {"waste_frac": 0.4}})
+    r_issue = next(x for x in pri["issues"] if x["queue"] == "residual")
+    sols = [
+        {"problem_id": r_issue["issue_id"], "type": "rewrite",
+         "targets": [{"path": "tools/t.py", "symbol": "t", "start": 10, "end": 30}]},
+        {"problem_id": "U1", "type": "delete",
+         "targets": [{"path": "prompts/p.py", "symbol": "system_prompt", "start": 1, "end": 3}]},
+        {"problem_id": "I1", "type": "rewrite",
+         "targets": [{"path": "coding_agent.py", "symbol": "loop", "start": 5, "end": 10}]},
+    ]
+    ordered = budget.order_solutions(sols, pri, m)
+    assert [x["problem_id"] for x in ordered] == ["I1", "U1", r_issue["issue_id"]]
+    assert [x["_queue"] for x in ordered] == ["modify", "delete", "residual"]
 
 
 def test_hard_evidence_from_orphan_files_and_conflict_check():

@@ -109,14 +109,15 @@ def _stage_s2(client, sources, s1, out, raw_dir, s0=None):
     return data
 
 
-def _stage_s3(client, sources, s1, s2, out, raw_dir, hints):
-    data = solve.build(client, s1, s2, sources, raw_dir, hints=hints)
+def _stage_s3(client, sources, s1, s2, out, raw_dir, hints, residuals=None):
+    data = solve.build(client, s1, s2, sources, raw_dir, hints=hints, residuals=residuals)
     v3util.save_json(out / "03_solutions.json", data)
     (out / "03_solutions.md").write_text(solve.solutions_markdown(data), encoding="utf-8")
     (out / "design_flaws.md").write_text(solve.flaws_markdown(data.get("design_flaws", [])), encoding="utf-8")
+    n_res = sum(1 for s in data["solutions"] if str(s.get("problem_id") or "").startswith("R"))
     print(
         f"stage S3: {len(data['solutions'])} solution(s), "
-        f"{len(data['design_flaws'])} design flaw(s)"
+        f"{len(data['design_flaws'])} design flaw(s), {n_res} residual block solution(s)"
     )
     return data
 
@@ -602,18 +603,23 @@ def cmd_compress(args: argparse.Namespace) -> int:
             print(f"map stage error: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 4
 
+    residuals: list[dict] = []
     try:
         if resume:
             s0 = json.loads((out / "00_harness_map.json").read_text(encoding="utf-8"))
             s1 = json.loads((out / "01_function_audit.json").read_text(encoding="utf-8"))
             s2 = json.loads((out / "02_impl_findings.json").read_text(encoding="utf-8"))
             s3 = json.loads((out / "03_solutions.json").read_text(encoding="utf-8"))
+            if map_data is not None:
+                residuals = scoring.residual_blocks(map_data, audit=s1, findings=s2)
             print("resume: reused 00_block_map/00_harness_map/01/02/03 from --out; skipped S0-S3 calls")
         else:
             s0 = _stage_s0(client, sources, index, chunks, out, raw_dir)
             s1 = _stage_s1(client, sources, s0, chunks, out, raw_dir, entries=list(args.entry))
             s2 = _stage_s2(client, sources, s1, out, raw_dir, s0=s0)
-            s3 = _stage_s3(client, sources, s1, s2, out, raw_dir, hints)
+            if map_data is not None:
+                residuals = scoring.residual_blocks(map_data, audit=s1, findings=s2)
+            s3 = _stage_s3(client, sources, s1, s2, out, raw_dir, hints, residuals=residuals)
     except v3util.StageError as exc:
         print(f"stage failed: {exc}", file=sys.stderr)
         v3util.save_json(out / "04_result.json", {
@@ -679,6 +685,7 @@ def cmd_compress(args: argparse.Namespace) -> int:
             audit=s1, findings=s2,
             goal=getattr(args, "goal", "mix"), alpha=getattr(args, "alpha", 0.5),
             gains=gains, hard_ids=hard_ids, costs=costs, metrics=metrics,
+            residuals=residuals,
         )
         v3util.save_json(out / "05_priority.json", priority)
         (out / "05_priority.md").write_text(scoring.markdown(priority), encoding="utf-8")
@@ -699,7 +706,7 @@ def cmd_compress(args: argparse.Namespace) -> int:
     excluded_paths |= uncovered
     results: list[dict] = []
     applied_sols: list[dict] = []
-    problem_by_id = {p["problem_id"]: p for p in solve._problems(s1, s2)}
+    problem_by_id = {p["problem_id"]: p for p in solve._problems(s1, s2, residuals)}
     stopped = False
 
     def _skip_result(sol: dict, reason: str) -> dict:
