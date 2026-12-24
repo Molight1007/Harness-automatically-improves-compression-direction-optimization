@@ -26,11 +26,12 @@ _SYSTEM = """你在检查一个 Python 项目的某个功能：它是否真正�
    - prompt_notes：源码里 prompts/ 下文本的用途、规模与重复情况。
    - tool_notes：tools/ 下模块对外暴露的接口定义规模与用途。
 2. inefficiencies（空耗与浪费；没有就空数组）
-   只收这三类，且必须在给定源码里有位置：
-   - waste：执行了但不改变结果——产出不影响最终结果或状态（包括判定恒真/永远通过、返回值或产出无人使用）。
+   只收这四类，且必须在给定源码里有位置：
+   - waste：执行了但不改变结果——产出不影响最终结果或状态。
+   - noop：判定恒真/永远通过、返回值或产出无人使用、执行对最终结果没有任何影响（可整段删除或简化）。
    - duplicate：同一工作重复执行且结果相同（同一数据重复读取/构建/发送，可合并的多次相同调用）。
    - costly：代价明显偏高而收益很小——例如构造或发送远超需要的大段输入随后丢弃或截断、循环内重复整段计算、为简单信息反复做完整转换。
-   每项：kind（waste|duplicate|costly）、where（path:行）、what（执行了什么）、why（为什么说它不改变结果或浪费在哪）、better（怎么改且对外行为不变）、gain（每次运行大约省多少调用/token/时间，估不出写 unknown）。
+   每项：kind（waste|noop|duplicate|costly）、where（path:行）、what（执行了什么）、why（为什么说它不改变结果或浪费在哪）、better（怎么改且对外行为不变）、gain（每次运行大约省多少调用/token/时间，估不出写 unknown）。
    每条都要能落到给定源码；仅靠减少对外返回信息、跳过必要步骤或改变判定才能解决的问题不要报告。
 只输出 JSON：
 {"implementations":[{"function_id":"F1","logic":"...","contract_check":"...","llm_calls":[{"where":"path:12","when":"...","what":"...","input":"..."}],"prompt_notes":"...","tool_notes":"..."}],
@@ -44,13 +45,15 @@ _WORKFLOW_SYSTEM = """你在检查一个 Python 项目一次完整运行的工�
 - 循环、重试或回退里重复执行相同操作；
 - 为大段内容做低收益的转换或多次复制。
 只报告能在给定源码定位、且改动后不减少对外可见信息、不改变计算与判定结果的问题；没有就空数组。
-每条：kind（waste|duplicate|costly）、where（path:行）、what、why、better、gain（估不出写 unknown）、functions（相关功能 id）。
+每条：kind（waste|noop|duplicate|costly）、where（path:行）、what、why、better、gain（估不出写 unknown）、functions（相关功能 id）。
 只输出 JSON：
 {"workflow_inefficiencies":[{"kind":"duplicate","where":"path:120","what":"...","why":"...","better":"...","gain":"unknown","functions":["F1","F2"]}]}"""
 
-_KINDS = {"waste", "duplicate", "costly"}
+_KINDS = {"waste", "noop", "duplicate", "costly"}
 _KIND_ALIASES = {
     "waste": "waste", "空耗": "waste", "无用": "waste",
+    "noop": "noop", "always_true": "noop", "unused_result": "noop", "outcome_independent": "noop",
+    "verdict_ignored": "noop", "恒真": "noop", "无人使用": "noop", "无关": "noop",
     "duplicate": "duplicate", "重复": "duplicate",
     "costly": "costly", "高成本": "costly", "低效": "costly",
 }

@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 
 from squeeze import elements, k as kcount
-from squeeze.v3util import loc_list, parse_loc
+from squeeze.v3util import NOOP_KINDS, loc_list, parse_loc
 
 LAMBDA = 1.0
 ACTION_WEIGHTS: dict[str, float] = {"delete": 1.0, "rewrite": 0.85, "merge": 1.0, "tool_or_flow": 1.0}
@@ -30,7 +30,6 @@ RISK_WEIGHTS: dict[str, dict[str, float]] = {
 }
 
 _STRONG_VERDICTS = {"superseded", "unwired", "unreachable"}
-_NOOP_KINDS = {"noop", "always_true", "verdict_ignored", "outcome_independent", "unused_result"}
 
 
 def _clip(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
@@ -117,35 +116,62 @@ def _dedent_block(lines: list[str]) -> str:
 
 
 def _measure_locs_k(root: Path | None, locs: list[str]) -> tuple[int, bool]:
-    """Sum net code lines (K_lines_nb) over locations; exact only when every loc is measurable."""
+    """Sum net code lines (K_lines_nb) over locations; exact only when every loc is measurable.
+
+    Overlapping ranges on the same file are merged so one line is never counted twice.
+    """
     if root is None or not locs:
         return 0, False
-    total = 0
-    ok = False
-    seen: set[tuple[str, int, int]] = set()
+    spans: dict[str, list[tuple[int, int]]] = {}
+    missed = False
     for loc in locs:
         path, a, b = parse_loc(loc)
-        if not path or a <= 0:
+        if not path:
             continue
-        key = (path, a, b)
-        if key in seen:
-            continue
-        seen.add(key)
         f = Path(root) / path
         try:
             lines = f.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError):
+            missed = True
             continue
-        if a > len(lines):
+        if a <= 0 or a > len(lines):
+            missed = True
             continue
         b = min(b or len(lines), len(lines))
-        seg = _dedent_block(lines[a - 1:b])
+        spans.setdefault(path, []).append((a, b))
+    total = 0
+    measured = False
+    for path, ranges in spans.items():
         try:
-            total += kcount.count_lines_nb(seg)
-            ok = True
-        except kcount.MeasureError:
+            lines = (Path(root) / path).read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            missed = True
             continue
-    return total, ok
+        lo, hi = 0, 0
+        for a, b in sorted(ranges):
+            if a <= hi:
+                hi = max(hi, b)
+                continue
+            if hi:
+                k, ok = _segment_k(lines, lo, hi)
+                total += k
+                measured = measured or ok
+                missed = missed or not ok
+            lo, hi = a, b
+        if hi:
+            k, ok = _segment_k(lines, lo, hi)
+            total += k
+            measured = measured or ok
+            missed = missed or not ok
+    return total, measured and not missed
+
+
+def _segment_k(lines: list[str], a: int, b: int) -> tuple[int, bool]:
+    """Net code lines of the 1-based inclusive line slice; ok=False when it does not parse alone."""
+    try:
+        return kcount.count_lines_nb(_dedent_block(lines[a - 1:b])), True
+    except kcount.MeasureError:
+        return 0, False
 
 
 def _norm_action(value, default: str) -> str:
@@ -160,10 +186,8 @@ def _confidence(kind: str, verdict: str, hard: bool) -> tuple[float, str]:
         v = (verdict or "unwired").lower()
         if v in _STRONG_VERDICTS:
             return 0.75, f"S1 {v}（已被取代/未接线）"
-        if v in _NOOP_KINDS:
-            return 0.75, f"S1 {v}（判定恒真或与结果无关）"
         return 0.60, f"S1 {v or 'unwired'}"
-    if kind in _NOOP_KINDS:
+    if kind in NOOP_KINDS:
         return 0.75, f"S2 {kind}（判定恒真或与结果无关）"
     if kind == "low_value":
         return 0.60, "S1 low_value"
@@ -197,7 +221,7 @@ def _collect_raw(audit: dict | None, findings: dict | None) -> list[dict]:
         if not isinstance(it, dict):
             continue
         kind = str(it.get("kind") or "inefficiency").lower()
-        default_action = "delete" if kind in _NOOP_KINDS else "rewrite"
+        default_action = "delete" if kind in NOOP_KINDS else "rewrite"
         raw.append({
             "issue_id": str(it.get("id") or f"I{i + 1}"), "kind": kind, "verdict": kind,
             "where": str(it.get("where") or ""), "name": str(it.get("name") or ""),

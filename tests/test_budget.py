@@ -98,7 +98,27 @@ def test_solution_tau_applied_once_not_squared():
     dl = next(x for x in ordered if x["type"] == "delete")
     assert abs(rw["_prio"] - 0.85 * issue["score_base"]) < 1e-6
     assert abs(dl["_prio"] - 1.0 * issue["score_base"]) < 1e-6
-    assert ordered[0]["type"] == "delete"
+    assert rw["_queue"] == "modify" and dl["_queue"] == "delete"
+    assert [x["type"] for x in ordered] == ["rewrite", "delete"]
+
+
+def test_rewrite_solution_for_delete_issue_still_runs_before_deletes():
+    m = _map()
+    audit = {"useless": [{"id": "U1", "name": "system_prompt", "where": "prompts/p.py:1-3",
+                          "verdict": "unwired"}]}
+    findings = {"inefficiencies": [{"id": "I1", "kind": "costly", "where": "coding_agent.py:5-10",
+                                    "what": "x", "why": "y"}]}
+    pri = score.build_priority(m, audit=audit, findings=findings,
+                               metrics={"I1": {"waste_frac": 0.4}})
+    sols = [
+        {"problem_id": "U1", "type": "delete",
+         "targets": [{"path": "prompts/p.py", "symbol": "system_prompt", "start": 1, "end": 3}]},
+        {"problem_id": "U1", "type": "rewrite",
+         "targets": [{"path": "prompts/p.py", "symbol": "system_prompt", "start": 1, "end": 3}]},
+    ]
+    ordered = budget.order_solutions(sols, pri, m)
+    assert [x["type"] for x in ordered] == ["rewrite", "delete"]
+    assert ordered[0]["_queue"] == "modify" and ordered[1]["_queue"] == "delete"
 
 
 def test_hard_evidence_from_orphan_files_and_conflict_check():

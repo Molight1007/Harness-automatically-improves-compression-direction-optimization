@@ -543,7 +543,7 @@ def cmd_compress(args: argparse.Namespace) -> int:
         hints = Path(args.hints_file).read_text(encoding="utf-8")
     resume = bool(getattr(args, "resume", False))
 
-    if getattr(args, "target_ratio", None) is not None and not getattr(args, "with_map", False):
+    if getattr(args, "target_ratio", None) is not None and not (getattr(args, "with_map", False) or resume):
         print("--target-ratio 需要同时加 --with-map", file=sys.stderr)
         return 2
     map_data = None
@@ -554,8 +554,8 @@ def cmd_compress(args: argparse.Namespace) -> int:
         if missing:
             print(f"--resume 缺少已有产物: {', '.join(missing)}", file=sys.stderr)
             return 2
-        if getattr(args, "with_map", False):
-            map_data = json.loads((out / "00_block_map.json").read_text(encoding="utf-8"))
+        # Resume reuses the saved block map so the saved ranking path is not silently skipped.
+        map_data = json.loads((out / "00_block_map.json").read_text(encoding="utf-8"))
     elif getattr(args, "with_map", False):
         try:
             elems = elements.build_elements(sources)
@@ -736,8 +736,6 @@ def cmd_compress(args: argparse.Namespace) -> int:
         return 5
 
     after_tree = prep.read_py(root)
-    after_prod = {p: t for p, t in after_tree.items() if not (p.startswith("tests/") or "/tests/" in p)}
-    after_visible = int(elements.build_elements(after_prod)["summary"].get("visible_tokens_est_total") or 0)
     edit_diff = gates.tree_diff(before_tree, after_tree)
     (out / "04_edit.patch").write_text(edit_diff, encoding="utf-8")
 
@@ -775,7 +773,8 @@ def cmd_compress(args: argparse.Namespace) -> int:
             edit_diff_text = ""
             (out / "04_edit.patch").write_text("", encoding="utf-8")
 
-    overall: dict = {}
+    overall: dict = {"verdict": "not_run", "reason": "无需整体审查（没有保留的改动或改动少于 2 条）",
+                     "suggested_fix": "none", "skipped": False}
     if passed and len(applied) >= 2:
         applied_solutions = [sol for sol, r in zip(ordered, results) if r.get("applied")]
         try:
@@ -795,6 +794,12 @@ def cmd_compress(args: argparse.Namespace) -> int:
             applied = []
             after_eval = verify.evaluate(root)
             (out / "04_edit.patch").write_text("", encoding="utf-8")
+    # Measure the tree actually kept (after any revert) so token deltas never report reverted edits.
+    final_prod = {
+        p: t for p, t in prep.read_py(root).items()
+        if not (p.startswith("tests/") or "/tests/" in p)
+    }
+    after_visible = int(elements.build_elements(final_prod)["summary"].get("visible_tokens_est_total") or 0)
     layers = after_eval["layers"]
     v3util.save_json(out / "04_check.json", results)
 

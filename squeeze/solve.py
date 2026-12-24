@@ -12,13 +12,14 @@ import json
 from pathlib import Path
 
 from squeeze import llm
-from squeeze.v3util import REVIEW_METHOD, StageError, as_int, ask_valid, context_for, is_int_like, truthy
+from squeeze.v3util import NOOP_KINDS, REVIEW_METHOD, StageError, as_int, ask_valid, context_for, is_int_like, truthy
 
 _SOL_TYPES = {"delete", "rewrite", "merge", "tool_or_flow"}
 _TYPE_RULES = {
     "useless_function": {"delete", "rewrite"},
     "low_value": {"delete", "rewrite", "merge"},
     "inefficiency": {"rewrite", "merge", "tool_or_flow"},
+    "noop": {"delete", "rewrite"},
 }
 _TYPE_ALIASES = {
     "delete": "delete", "删除": "delete", "删": "delete",
@@ -51,7 +52,7 @@ _SYSTEM = """你在为一个 Python 项目出修改方案。下面给出全部�
 2. 确实无法在当前仓库内通过改代码解决：写进 design_flaws：problem_id、where、symptom、root_cause、consequence、evidence（file:line）、suggestion、why_not_auto（缺什么：外部接口/数据/设施）。
 规则：
 - 每条问题只能出现在 solutions 或 design_flaws 之一；能在当前仓库内改代码解决，就必须写 solutions。
-- type 须与问题类型对应：无用功能（useless_function）只能 delete|rewrite；低价值（low_value）只能 delete|rewrite|merge（按其 action 建议优先）；空耗或浪费（inefficiency）只能 rewrite|merge|tool_or_flow。
+- type 须与问题类型对应：无用功能（useless_function）只能 delete|rewrite；低价值（low_value）只能 delete|rewrite|merge（按其 action 建议优先）；空耗或浪费（inefficiency）只能 rewrite|merge|tool_or_flow；判定恒真或结果无关（noop）只能 delete|rewrite。
 - 删除仍被调用的代码时，把调用点一并列入 targets（先替换、后删除）。
 - 新实现取代旧实现时在原位替换，不并存两套等价实现。
 - 每个 solution 额外给 gain_est：预计净省代码行 k_save（正数=代码变少；删除填删掉的行数，改写变短填正数、变长填负数）、每任务 token 节省比例 t_save_frac（−1 到 1；负数表示更费）、每任务时间节省比例 l_save_frac（−1 到 1；负数表示更慢）、一句话依据 basis。没有把握就填保守值，不涉及就填 0；这只是预测，会单独标记 llm_est。
@@ -104,10 +105,11 @@ def _problems(audit_data: dict, findings: dict) -> list[dict]:
             "evidence": u.get("evidence", ""),
         })
     for it in findings.get("inefficiencies", []):
+        kind = str(it.get("kind") or "").lower()
         out.append({
             "problem_id": it["id"],
             "source": "S2",
-            "kind": "inefficiency",
+            "kind": "noop" if kind in NOOP_KINDS else "inefficiency",
             "function_id": it.get("function_id", ""),
             "function_card": cards.get(str(it.get("function_id", "")), {}),
             "where": it.get("where", ""),

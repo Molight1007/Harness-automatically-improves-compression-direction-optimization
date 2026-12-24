@@ -111,7 +111,9 @@ def order_solutions(solutions: list[dict], priority: dict, map_data: dict) -> li
         tau = scoring.ACTION_WEIGHTS.get(str(sol.get("type") or "").lower(), 1.0)
         if issue:
             bid = str(issue.get("block_id") or "")
-            queue = str(issue.get("queue") or "modify")
+            # Queue follows what the solution actually does: a rewrite for a delete-issue must
+            # still run before deletes (replacement before deletion).
+            queue = "delete" if str(sol.get("type") or "").lower() == "delete" else "modify"
             base = float(issue.get("score_base") or 0.0)
             prio = tau * base
         else:

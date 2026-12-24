@@ -70,7 +70,7 @@ _SYSTEM = """你在核对一个 Python 项目的功能清单：清单里列出�
 - relations：与其他功能的联系。
 分块里有清单遗漏的功能可新增（id 留空，给 name、purpose、contract、call_path、verdict、code_blocks）。
 useless：只收 verdict 为 superseded 或 unwired 的功能：name、where、contract、verdict、replaced_by（没有写 none）、evidence（file:line）。
-low_value：在用但意义不大的功能（职责重复、仅做简单转发或格式转换、只为遗留路径服务），每条：name、where、contract、why_low_value（事实依据）、action（delete | rewrite | merge 之一）、evidence（file:line）。拿不准或有独立对外作用的功能不要放进来。
+low_value：在用但意义不大的功能（职责重复、仅做简单转发或格式转换、只为遗留路径服务、执行结果无人使用或判定恒真/与最终结果无关），每条：name、where、contract、why_low_value（事实依据）、action（delete | rewrite | merge 之一）、evidence（file:line）。拿不准或有独立对外作用的功能不要放进来。
 如果输入末尾附了【程序静态候选】，它只是线索：可能通过动态入口、注册表或字符串被调用，必须在调用链上确认；确认已失效才写进 useless。
 只依据给定代码，不猜。没有就给空数组。只输出 JSON：
 {"functions":[{"id":"F1","name":"","contract":"","call_path":"","verdict":"active","replaced_by":"","code_blocks":[{"where":"path:10-40","does":"..."}],"relations":["..."]}],

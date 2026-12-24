@@ -546,6 +546,22 @@ def test_batch_validate_enforces_type_by_kind():
     assert any("inefficiency" in e for e in v_ineff({"solutions": [dict(base, problem_id="I3", type="delete")], "design_flaws": []}))
 
 
+def test_noop_kind_survives_normalization_and_allows_delete():
+    assert impl._norm_kind("always_true") == "noop"
+    assert impl._norm_kind("恒真判定") == "noop"
+    assert impl._norm_kind("结果无关") == "noop"
+    assert impl._norm_kind("costly") == "costly"
+    findings = {"inefficiencies": [{"id": "I9", "kind": "noop", "where": "a.py:1", "what": "w", "why": "y"}]}
+    problems = solve._problems({"functions": [], "low_value": []}, findings)
+    assert problems[0]["kind"] == "noop"
+    v_noop = solve._batch_validate({"I9": "noop"})
+    base = {
+        "targets": [{"path": "a.py", "symbol": "f", "start": 1, "end": 2}],
+        "change": "c", "contract": "same", "why_it_works": "w", "generalization": "g",
+    }
+    assert v_noop({"solutions": [dict(base, problem_id="I9", type="delete")], "design_flaws": []}) == []
+
+
 def test_plan_apply_order_rewrites_first_and_skips_conflicts():
     sols = [
         {"problem_id": "U1", "type": "delete", "targets": [{"path": "a.py", "symbol": "f", "start": 1, "end": 10}]},

@@ -169,6 +169,26 @@ def test_indented_method_where_is_measurable(tmp_path):
     assert x["k_measured"] is True and x["target_k"] == expected and x["score"] > 0
 
 
+def test_overlapping_locations_are_merged_and_incomplete_measure_is_flagged(tmp_path):
+    root = _root(tmp_path)
+    k, ok = score._measure_locs_k(root, ["tools/t.py:10-20", "tools/t.py:15-30"])
+    alone, _ = score._measure_locs_k(root, ["tools/t.py:10-30"])
+    assert ok is True and k == alone
+    k2, ok2 = score._measure_locs_k(root, ["tools/t.py:10-30", "missing.py:1-5"])
+    assert ok2 is False and k2 == alone
+    _, ok3 = score._measure_locs_k(root, ["tools/t.py:999-1000"])
+    assert ok3 is False
+
+
+def test_s2_noop_kind_from_pipeline_is_strong_and_delete(tmp_path):
+    # kind after impl._norm_kind (e.g. always_true -> noop) must stay on the strong/delete path.
+    findings = {"inefficiencies": [{"id": "I3", "kind": "noop", "where": "prompts/p.py:1-3",
+                                    "what": "恒真", "why": "无人使用"}]}
+    data = score.build_priority(_map(), root=_root(tmp_path), findings=findings)
+    x = data["issues"][0]
+    assert x["action"] == "delete" and x["queue"] == "delete" and x["confidence"] == 0.75
+
+
 def test_chunk_validator_blocks_missing_split_and_mixed_protection():
     validate = blockmap._chunk_validate({"a1", "a2", "a3"}, {"a3"}, [["a1", "a2"]])
     ok = {"blocks": [

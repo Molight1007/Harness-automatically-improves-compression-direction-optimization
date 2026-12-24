@@ -13,6 +13,10 @@ from pathlib import Path
 
 from squeeze import llm
 
+# S2 finding kinds whose output never affects the result (treated as strong evidence, deletable).
+# Aliases are accepted so model wording like always_true/unused_result lands on the same bucket.
+NOOP_KINDS = frozenset({"noop", "always_true", "verdict_ignored", "outcome_independent", "unused_result"})
+
 REVIEW_METHOD = """【审查方法】对每段代码按同一顺序判断：
 1. 职责：它解决什么问题，在什么时机被调用，输入什么、产出什么、由谁使用结果。
 2. 实现：从程序入口沿调用路径确认它是否真的被执行、结果是否被使用（给出 file:line；动态入口、注册表、字符串调用同样算）。
