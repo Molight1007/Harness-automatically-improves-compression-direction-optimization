@@ -1,8 +1,10 @@
 """Issue-level evidence ranking for a v3 harness map (pure program, no model calls).
 
 Only S1/S2 findings become ranked issues; no-evidence blocks are listed as unassessed and are
-never scored by block size. Delete uses program-measured target K; rewrite uses measured waste
-or an optional LLM gain estimate (larger of t/l save share and k_save/k_base).
+never scored by block size. Delete uses program-measured target K and weight 1; rewrite uses
+measured waste or an optional LLM gain estimate (max of t/l share and k_save/k_base), is
+weighted by the S2 implementation score (weight 1.0 at score 10 up to 1.5 at score 0), and
+falls back to a score-based benefit floor (0.01 * (10-score)/10) when no gain is given.
 Anchors: docs/打分标准与评分细则_定稿v5_20261221.md §3.
 """
 
@@ -195,6 +197,101 @@ def _confidence(kind: str, verdict: str, hard: bool) -> tuple[float, str]:
     return 0.60, f"S2 {kind or 'inefficiency'}"
 
 
+def _load_scores(findings: dict | None) -> dict[str, dict]:
+    """Function id -> {score, disposition} from S2 function_scores (fallback: implementations)."""
+    out: dict[str, dict] = {}
+
+    def add(fid, value: dict) -> None:
+        raw = value.get("impl_score")
+        if isinstance(raw, bool):
+            return
+        try:
+            sc = int(float(raw))
+        except (TypeError, ValueError):
+            return
+        if fid in out:
+            return
+        out[fid] = {
+            "score": max(0, min(10, sc)),
+            "disposition": str(value.get("disposition") or "").strip().lower(),
+            "score_basis": str(value.get("score_basis") or ""),
+        }
+
+    fs = (findings or {}).get("function_scores")
+    if isinstance(fs, dict):
+        for fid, v in fs.items():
+            if isinstance(v, dict):
+                add(str(fid), v)
+    for it in (findings or {}).get("implementations") or []:
+        if isinstance(it, dict) and it.get("function_id"):
+            add(str(it["function_id"]), it)
+    return out
+
+
+def _audit_card_spans(audit: dict | None) -> dict[str, list[tuple[str, int, int]]]:
+    cards: dict[str, list[tuple[str, int, int]]] = {}
+    for f in (audit or {}).get("functions", []) or []:
+        if not isinstance(f, dict) or not f.get("id"):
+            continue
+        spans: list[tuple[str, int, int]] = []
+        locs = list(loc_list(f.get("where")))
+        for cb in f.get("code_blocks") or []:
+            if isinstance(cb, dict):
+                locs.extend(loc_list(cb.get("where")))
+        for loc in locs:
+            p, a, b = parse_loc(loc)
+            if p and a > 0:
+                spans.append((p, a, max(a, b)))
+        cards[str(f["id"])] = spans
+    return cards
+
+
+def _card_for_where(where: str, cards: dict[str, list[tuple[str, int, int]]]) -> str:
+    path, a, b = parse_loc(where)
+    if not path:
+        return ""
+    best, best_n = "", 0
+    for fid, spans in cards.items():
+        n = 0
+        for p, s, e in spans:
+            if p != path:
+                continue
+            if a <= 0:
+                n += 1
+            else:
+                n += max(0, min(b, e) - max(a, s) + 1)
+        if n > best_n:
+            best, best_n = fid, n
+    return best
+
+
+def _impl_weight(score: int | None) -> float:
+    """Rewrite weight: 1.0 at score 10 (good) up to 1.5 at score 0 (bad); unscored = 1.0."""
+    if score is None:
+        return 1.0
+    return round(1.0 + 0.5 * (10 - int(score)) / 10.0, 4)
+
+
+def _score_floor(score: int | None) -> float:
+    """Benefit floor for a rewrite without a gain estimate: 0 at score 10 up to 0.01 at score 0."""
+    if score is None:
+        return 0.0
+    return round(0.01 * (10 - int(score)) / 10.0, 6)
+
+
+def _score_entry(r: dict, scores: dict[str, dict], cards: dict[str, list[tuple[str, int, int]]]) -> dict | None:
+    fid = str(r.get("function_id") or "")
+    if fid:
+        hits = [scores[x.strip()] for x in fid.split(",") if x.strip() in scores]
+        if hits:
+            return min(hits, key=lambda z: z["score"])
+    if r.get("source") == "S1":
+        cid = _card_for_where(str(r.get("where") or ""), cards)
+        if cid and cid in scores:
+            return scores[cid]
+    return None
+
+
 def _collect_raw(audit: dict | None, findings: dict | None) -> list[dict]:
     """Flatten S1 useless/low_value and S2 inefficiencies into issue records."""
     raw: list[dict] = []
@@ -258,9 +355,11 @@ def build_priority(
 ) -> dict:
     """Rank S1/S2 issues, not blocks; no-evidence blocks stay unassessed.
 
-    delete score = confidence * program-measured K share / (1+rho); rewrite benefit = measured
-    waste_frac, else the issue's own gain (max of t/l share and k_save/k_base), else block gain
-    split across its rewrites, else 0. alpha/goal/costs kept for API compatibility.
+    Delete: weight 1, benefit = program-measured K share. Rewrite: weight = 1 + 0.5*(10-score)/10
+    from S2 impl_score (unscored = 1); benefit = measured waste_frac, else max of the issue's own
+    gain t/l share and k_save/k_base, else block share split, floored by 0.01*(10-score)/10.
+    S1 useless cards whose S2 disposition is rewrite move to the modify queue.
+    score = tau * confidence * benefit * weight / (1 + rho). alpha/goal/costs kept for API.
     """
     goal = str(goal or "mix").lower()
     goal = goal if goal in GOALS else "mix"
@@ -301,8 +400,20 @@ def build_priority(
         )
 
     raw = _collect_raw(audit, findings)
+    fn_scores = _load_scores(findings)
+    card_spans = _audit_card_spans(audit)
     rewrite_count: dict[str, int] = {}
     for r in raw:
+        sc = _score_entry(r, fn_scores, card_spans)
+        r["_score"] = sc
+        if (
+            r["action"] == "delete"
+            and r["source"] == "S1"
+            and r["kind"] == "useless_function"
+            and sc is not None
+            and sc.get("disposition") == "rewrite"
+        ):
+            r["action"] = "rewrite"
         locs = loc_list(r["where"])
         mb = _match_block(locs, cand_blocks, spans_by_block)
         r["_block"] = mb
@@ -320,6 +431,9 @@ def build_priority(
         hard = bool(bid and bid in hard_set)
         conf, conf_basis = _confidence(r["kind"], r["verdict"], hard)
         action = r["action"]
+        sc = r.get("_score") or {}
+        impl_score = sc.get("score")
+        impl_weight = 1.0 if action == "delete" else _impl_weight(impl_score)
         target_k, k_ok = _measure_locs_k(root, locs)
         benefit = 0.0
         benefit_source = "unmeasured"
@@ -344,8 +458,12 @@ def build_priority(
                 if share > 0 or k_share > 0:
                     benefit = _clip(max(share, k_share) / div)
                     benefit_source = "llm_est" if share >= k_share else "llm_k"
+                floor = _score_floor(impl_score)
+                if floor > benefit:
+                    benefit = _clip(floor)
+                    benefit_source = "llm_score_floor"
         tau = ACTION_WEIGHTS.get(action, 1.0)
-        score_base = conf * benefit / (1.0 + LAMBDA * rho)
+        score_base = conf * benefit * impl_weight / (1.0 + LAMBDA * rho)
         issues.append({
             "issue_id": r["issue_id"], "kind": r["kind"], "verdict": r["verdict"], "source": r["source"],
             "where": r["where"], "name": r["name"], "evidence": r["evidence"],
@@ -353,6 +471,7 @@ def build_priority(
             "block_id": bid, "layer": layer, "confidence": conf, "confidence_basis": conf_basis,
             "rho": rho, "risk_parts": risk_parts, "target_k": target_k,
             "k_measured": bool(k_ok), "benefit": round(benefit, 6), "benefit_source": benefit_source,
+            "impl_score": impl_score, "impl_weight": impl_weight,
             "score_base": round(score_base, 6), "score": round(tau * score_base, 6),
             "_arrival": idx,
         })
@@ -421,7 +540,7 @@ def build_priority(
         "risk_weights": RISK_WEIGHTS,
         "normalization": modes,
         "queue_policy": "排序：删除队列在前、改写队列在后（队列内按分数）；应用：改写先于删除（先替换后删除）",
-        "notes": "只排有 S1/S2 证据的问题；无证据块列 unassessed，不用块大小兜底；删除收益=程序按 where 行区间实测的 K 占比；改写收益=实测 waste_frac 优先，其次方案按问题 id 的 gain：t/l 节省占比与 k_save/基线K 取大者（来源 llm_est / llm_k；无单条时按同块改写均摊），否则 0（按置信度与风险排）；score=tau*confidence*benefit/(1+rho)",
+        "notes": "只排有 S1/S2 证据的问题；无证据块列 unassessed，不用块大小兜底；删除队权重恒 1、收益=程序按 where 行区间实测的 K 占比；改写队权重=1+0.5*(10-impl_score)/10（S2 实现质量分，无分=1），收益=实测 waste_frac 优先，其次方案按问题 id 的 gain：t/l 节省占比与 k_save/基线K 取大者（来源 llm_est / llm_k；无单条时按同块改写均摊），无实测/估计时用评分补底 0.01*(10-impl_score)/10（来源 llm_score_floor；无评分仍 0）；S1 判无用但 S2 disposition=rewrite 的卡转入改写队；score=tau*confidence*benefit*impl_weight/(1+rho)",
     }
     ranking = [[x["issue_id"], x["queue"], x["score"], x["rank"], x["apply_order"]] for x in issues]
     freeze_src = json.dumps(
@@ -433,8 +552,8 @@ def build_priority(
     for x in issues:
         x.pop("_arrival", None)
     return {
-        "schema": "priority_v4",
-        "formula": "issue-level: score = tau * confidence * benefit / (1+rho); deletes: benefit=program-measured K share; rewrites: benefit=measured waste_frac or llm gain max(t/l share, k_save/k_base); no-evidence blocks unassessed",
+        "schema": "priority_v5",
+        "formula": "issue-level: score = tau * confidence * benefit * impl_weight / (1+rho); deletes: impl_weight=1, benefit=program-measured K share; rewrites: impl_weight=1+0.5*(10-impl_score)/10, benefit=measured waste_frac or max(llm gain max(t/l share, k_save/k_base), 0.01*(10-impl_score)/10); no-evidence blocks unassessed",
         "harness": {
             "map_hash": map_data.get("map_hash", ""),
             "k_before": map_data.get("audit", {}).get("k_total", 0),
@@ -454,7 +573,7 @@ def markdown(data: dict) -> str:
     h = data.get("harness", {})
     p = data.get("params", {})
     lines = [
-        "# 压缩问题排序（v4，证据驱动）", "",
+        "# 压缩问题排序（v5，证据驱动）", "",
         f"- 规则：`{data.get('formula', '')}`",
         f"- map_hash：`{h.get('map_hash', '')}`　priority_hash：`{data.get('freeze', {}).get('priority_hash', '')}`",
         f"- 目标：{p.get('goal', 'mix')}　λ={p.get('lambda', LAMBDA)}　{p.get('queue_policy', '')}",
@@ -470,15 +589,16 @@ def markdown(data: dict) -> str:
             continue
         lines += [
             f"## {title}", "",
-            "| 队列名次 | 问题 | 动作 | 类型/判定 | 位置 | 块 | 置信 | 实测K | 收益 | 收益来源 | ρ | 分数 | 依据 |",
-            "|---:|---|---|---|---|---|---:|---:|---:|---|---:|---:|---|",
+            "| 队列名次 | 问题 | 动作 | 类型/判定 | 位置 | 块 | 置信 | 实测K | 收益 | 收益来源 | 质量分 | 权重 | ρ | 分数 | 依据 |",
+            "|---:|---|---|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---|",
         ]
         for x in sorted(rows, key=lambda y: y.get("queue_rank", 0)):
             lines.append(
                 f"| {x.get('queue_rank')} | {x.get('issue_id')} | {x.get('action')} | "
                 f"{x.get('kind')}/{x.get('verdict')} | {x.get('where')} | {x.get('block_id')} | "
                 f"{x.get('confidence')} | {x.get('target_k')} | {x.get('benefit')} | "
-                f"{x.get('benefit_source')} | {x.get('rho')} | {x.get('score')} | {x.get('confidence_basis')} |"
+                f"{x.get('benefit_source')} | {x.get('impl_score') if x.get('impl_score') is not None else '-'} | "
+                f"{x.get('impl_weight')} | {x.get('rho')} | {x.get('score')} | {x.get('confidence_basis')} |"
             )
         lines.append("")
     if data.get("unassessed"):

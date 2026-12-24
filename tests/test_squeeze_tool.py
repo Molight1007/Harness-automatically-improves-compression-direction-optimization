@@ -704,16 +704,32 @@ def test_audit_claim_into_existing_function_counts_as_covered(tmp_path):
     assert any(cb["where"] == "a.py:1-2" for cb in f1["code_blocks"])
 
 
-def test_impl_build_skips_low_value_functions(tmp_path):
+def test_impl_build_scores_every_card_including_low_value(tmp_path):
     sources = {"a.py": "def wrap():\n    return 1\n"}
-    audit_data = {"functions": [{
-        "id": "F1", "name": "wrap", "purpose": "p", "contract": "c", "call_path": "a.py:1",
-        "where": ["a.py:1-2"], "status": "active", "low_value": True, "low_value_action": "rewrite",
-    }]}
-    client = _SeqClient([])
+    audit_data = {
+        "functions": [{
+            "id": "F1", "name": "wrap", "purpose": "p", "contract": "c", "call_path": "a.py:1",
+            "where": ["a.py:1-2"], "status": "active", "low_value": True, "low_value_action": "rewrite",
+        }],
+        "low_value": [{
+            "id": "U1", "where": "a.py:1-2", "name": "wrap", "contract": "c",
+            "why_low_value": "简单转发", "action": "rewrite", "evidence": "a.py:1",
+        }],
+    }
+    reply = json.dumps({
+        "implementations": [{
+            "function_id": "F1", "logic": "l", "contract_check": "ok", "impl_score": 6,
+            "score_basis": "a.py:1 只转发一次，无额外开销", "llm_calls": [],
+            "disposition": "rewrite", "disposition_basis": "可内联，保留契约",
+        }],
+        "inefficiencies": [],
+    }, ensure_ascii=False)
+    client = _SeqClient([reply])
     out = impl.build(client, audit_data, sources, tmp_path, harness_map={"workflow": []})
-    assert out["implementations"] == [] and out["inefficiencies"] == []
-    assert client.calls == []
+    assert out["function_scores"]["F1"]["impl_score"] == 6
+    assert out["function_scores"]["F1"]["s1_verdict"] == "low_value"
+    assert out["function_scores"]["F1"]["disposition"] == "rewrite"
+    assert "s1_verdict" in client.calls[0]["user"]
 
 
 def test_brief_index_lists_tests_as_readonly_reference():
@@ -844,13 +860,93 @@ def test_impl_build_isolates_function_failure(tmp_path):
         {"id": "F2", "name": "b", "purpose": "p", "contract": "c", "call_path": "a.py:5", "where": ["a.py:5-6"], "status": "active"},
     ]}
     valid = json.dumps({
-        "implementations": [{"function_id": "F2", "logic": "l", "contract_check": "ok", "llm_calls": []}],
+        "implementations": [{"function_id": "F2", "logic": "l", "contract_check": "ok", "impl_score": 8,
+                             "score_basis": "a.py:5 直接返回常量", "llm_calls": []}],
         "inefficiencies": [],
     }, ensure_ascii=False)
     client = _FlakyClient([llm.LLMError("boom"), llm.LLMError("boom"), valid])
     out = impl.build(client, audit_data, sources, tmp_path, harness_map={"workflow": []})
     assert out["uncovered_functions"] == ["F1"]
     assert len(out["implementations"]) == 1 and out["implementations"][0]["function_id"] == "F2"
+    assert out["function_scores"]["F2"]["impl_score"] == 8
+
+
+def test_impl_validate_requires_score_severity_and_disposition():
+    base_imp = {"function_id": "F1", "logic": "l", "contract_check": "ok", "llm_calls": []}
+    base_ineff = {"kind": "costly", "where": "a.py:1", "what": "w", "why": "y", "better": "b"}
+    def bad_score():
+        data = {"implementations": [dict(base_imp)], "inefficiencies": []}
+        return impl._validate(data)
+    errs = bad_score()
+    assert any("impl_score" in e for e in errs) and any("score_basis" in e for e in errs)
+    imp = dict(base_imp, impl_score=11, score_basis="x")
+    assert any("impl_score" in e for e in impl._validate({"implementations": [imp], "inefficiencies": []}))
+    imp["impl_score"] = 7
+    assert impl._validate({"implementations": [imp], "inefficiencies": [dict(base_ineff)]}) != []
+    ineff = dict(base_ineff, severity="high")
+    assert impl._validate({"implementations": [imp], "inefficiencies": [ineff]}) == []
+    assert any("disposition" in e for e in impl._validate(
+        {"implementations": [imp], "inefficiencies": []}, {"F1"}))
+    imp2 = dict(imp, disposition="rewrite", disposition_basis="a.py:1 可复用")
+    assert impl._validate({"implementations": [imp2], "inefficiencies": []}, {"F1"}) == []
+
+
+def test_impl_build_s1_useless_card_gets_disposition(tmp_path):
+    sources = {"a.py": "def old():\n    return 1\n"}
+    audit_data = {
+        "functions": [{
+            "id": "F1", "name": "old", "purpose": "p", "contract": "c", "call_path": "none",
+            "where": ["a.py:1-2"], "status": "unwired", "verdict": "unwired",
+        }],
+        "useless": [{
+            "id": "U1", "name": "old", "where": "a.py:1-2", "contract": "c",
+            "verdict": "unwired", "replaced_by": "none", "evidence": "a.py:1",
+        }],
+    }
+    reply = json.dumps({
+        "implementations": [{
+            "function_id": "F1", "logic": "return 1", "contract_check": "无人调用",
+            "impl_score": 5, "score_basis": "a.py:1 无调用但实现简单", "llm_calls": [],
+            "disposition": "delete", "disposition_basis": "a.py:1 无引用",
+        }],
+        "inefficiencies": [],
+    }, ensure_ascii=False)
+    client = _SeqClient([reply])
+    out = impl.build(client, audit_data, sources, tmp_path, harness_map={"workflow": []})
+    assert "s1_verdict" in client.calls[0]["user"] and "unwired" in client.calls[0]["user"]
+    assert out["function_scores"]["F1"]["disposition"] == "delete"
+    assert out["function_scores"]["F1"]["impl_score"] == 5
+
+
+def test_solve_disposition_forces_solution_type():
+    v = solve._batch_validate({"U1": {"kind": "useless_function", "disposition": "rewrite"}})
+    sol = {
+        "problem_id": "U1", "type": "delete",
+        "targets": [{"path": "a.py", "symbol": "f", "start": 1, "end": 2}],
+        "change": "c", "contract": "same", "why_it_works": "w", "generalization": "g",
+    }
+    errs = v({"solutions": [sol], "design_flaws": []})
+    assert any("rewrite" in e for e in errs)
+    assert v({"solutions": [dict(sol, type="rewrite")], "design_flaws": []}) == []
+    v2 = solve._batch_validate({"U2": {"kind": "useless_function", "disposition": "delete"}})
+    assert any("delete" in e for e in v2({"solutions": [dict(sol, problem_id="U2", type="rewrite")], "design_flaws": []}))
+
+
+def test_problem_carries_impl_score_and_disposition():
+    audit_data = {
+        "functions": [{"id": "F1", "name": "old", "where": ["a.py:1-2"], "code_blocks": []}],
+        "useless": [{"id": "U1", "name": "old", "where": "a.py:1-2", "verdict": "unwired", "contract": "c"}],
+        "low_value": [],
+    }
+    findings = {
+        "function_scores": {"F1": {"impl_score": 3, "score_basis": "b", "disposition": "rewrite"}},
+        "inefficiencies": [{"id": "I1", "function_id": "F1", "where": "a.py:1", "kind": "costly", "severity": "high"}],
+    }
+    probs = solve._problems(audit_data, findings)
+    u = next(p for p in probs if p["problem_id"] == "U1")
+    i = next(p for p in probs if p["problem_id"] == "I1")
+    assert u["impl_score"] == 3 and u["disposition"] == "rewrite"
+    assert i["impl_score"] == 3 and i["severity"] == "high"
 
 
 def test_solve_accepts_type_alias():

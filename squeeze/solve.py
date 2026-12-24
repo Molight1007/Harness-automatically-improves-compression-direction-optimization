@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 
 from squeeze import llm
-from squeeze.v3util import NOOP_KINDS, REVIEW_METHOD, StageError, as_int, ask_valid, context_for, is_int_like, truthy
+from squeeze.v3util import NOOP_KINDS, REVIEW_METHOD, StageError, as_int, ask_valid, context_for, is_int_like, loc_list, parse_loc, truthy
 
 _SOL_TYPES = {"delete", "rewrite", "merge", "tool_or_flow"}
 _TYPE_RULES = {
@@ -52,7 +52,7 @@ _SYSTEM = """你在为一个 Python 项目出修改方案。下面给出全部�
 2. 确实无法在当前仓库内通过改代码解决：写进 design_flaws：problem_id、where、symptom、root_cause、consequence、evidence（file:line）、suggestion、why_not_auto（缺什么：外部接口/数据/设施）。
 规则：
 - 每条问题只能出现在 solutions 或 design_flaws 之一；能在当前仓库内改代码解决，就必须写 solutions。
-- type 须与问题类型对应：无用功能（useless_function）只能 delete|rewrite；低价值（low_value）只能 delete|rewrite|merge（按其 action 建议优先）；空耗或浪费（inefficiency）只能 rewrite|merge|tool_or_flow；判定恒真或结果无关（noop）只能 delete|rewrite。
+- type 须与问题类型对应：无用功能（useless_function）只能 delete|rewrite；若问题带 disposition（delete 或 rewrite，表示已判该功能的实现该删还是该改），方案 type 须与它一致；低价值（low_value）只能 delete|rewrite|merge（按其 action 建议优先）；空耗或浪费（inefficiency）只能 rewrite|merge|tool_or_flow；判定恒真或结果无关（noop）只能 delete|rewrite。
 - 删除仍被调用的代码时，把调用点一并列入 targets（先替换、后删除）。
 - 新实现取代旧实现时在原位替换，不并存两套等价实现。
 - 每个 solution 额外给 gain_est：预计净省代码行 k_save（正数=代码变少；删除填删掉的行数，改写变短填正数、变长填负数）、每任务 token 节省比例 t_save_frac（−1 到 1；负数表示更费）、每任务时间节省比例 l_save_frac（−1 到 1；负数表示更慢）、一句话依据 basis。没有把握就填保守值，不涉及就填 0；这只是预测，会单独标记 llm_est。
@@ -68,8 +68,45 @@ _CONVERT_ADDON = """这一批问题上一轮被记为 design_flaw，但已经给
 确实需要仓库外部接口/协议、新数据或新基础设施时，才保留 design_flaw 并填写 why_not_auto。"""
 
 
+def _card_for_where(where: str, cards: list[dict]) -> dict:
+    """Function card whose own where/code_blocks overlaps the given location (best overlap)."""
+    path, a, b = parse_loc(where)
+    if not path:
+        return {}
+    best, best_n = {}, 0
+    for f in cards:
+        if not isinstance(f, dict):
+            continue
+        locs = list(loc_list(f.get("where")))
+        for cb in f.get("code_blocks") or []:
+            if isinstance(cb, dict):
+                locs.extend(loc_list(cb.get("where")))
+        n = 0
+        for loc in locs:
+            p, s, e = parse_loc(loc)
+            if p == path and a > 0:
+                n += max(0, min(b, max(s, e)) - max(a, s) + 1)
+        if n > best_n:
+            best, best_n = f, n
+    return best
+
+
+def _problem_scores(findings: dict | None) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    fs = (findings or {}).get("function_scores")
+    if isinstance(fs, dict):
+        for fid, v in fs.items():
+            if isinstance(v, dict) and v.get("impl_score") is not None:
+                out[str(fid)] = v
+    for it in (findings or {}).get("implementations") or []:
+        if isinstance(it, dict) and it.get("function_id") and it.get("impl_score") is not None:
+            out.setdefault(str(it["function_id"]), it)
+    return out
+
+
 def _problems(audit_data: dict, findings: dict) -> list[dict]:
     out: list[dict] = []
+    cards_list = [f for f in audit_data.get("functions", []) if isinstance(f, dict)]
     cards = {
         str(f.get("id", "")): {
             "name": f.get("name", ""),
@@ -77,10 +114,18 @@ def _problems(audit_data: dict, findings: dict) -> list[dict]:
             "contract": f.get("contract", ""),
             "where": f.get("where", []),
         }
-        for f in audit_data.get("functions", [])
+        for f in cards_list
     }
+    scores = _problem_scores(findings)
+
+    def card_score(card: dict) -> tuple[object, str]:
+        s = scores.get(str(card.get("id") or ""), {})
+        return s.get("impl_score"), str(s.get("disposition") or "").strip().lower()
+
     for u in audit_data.get("useless", []):
-        out.append({
+        card = _card_for_where(str(u.get("where") or ""), cards_list)
+        sc, disp = card_score(card)
+        item = {
             "problem_id": u["id"],
             "source": "S1",
             "kind": "useless_function",
@@ -90,7 +135,12 @@ def _problems(audit_data: dict, findings: dict) -> list[dict]:
             "verdict": u.get("verdict", ""),
             "replaced_by": u.get("replaced_by", ""),
             "evidence": u.get("evidence", ""),
-        })
+        }
+        if sc is not None:
+            item["impl_score"] = sc
+        if disp in ("delete", "rewrite"):
+            item["disposition"] = disp
+        out.append(item)
     for u in audit_data.get("low_value", []):
         out.append({
             "problem_id": u["id"],
@@ -106,16 +156,20 @@ def _problems(audit_data: dict, findings: dict) -> list[dict]:
         })
     for it in findings.get("inefficiencies", []):
         kind = str(it.get("kind") or "").lower()
+        fid = str(it.get("function_id") or "")
+        sc = scores.get(fid, {})
         out.append({
             "problem_id": it["id"],
             "source": "S2",
             "kind": "noop" if kind in NOOP_KINDS else "inefficiency",
-            "function_id": it.get("function_id", ""),
-            "function_card": cards.get(str(it.get("function_id", "")), {}),
+            "function_id": fid,
+            "function_card": cards.get(fid, {}),
+            "impl_score": sc.get("impl_score"),
             "where": it.get("where", ""),
             "what": it.get("what", ""),
             "why": it.get("why", ""),
             "better": it.get("better", ""),
+            "severity": it.get("severity", ""),
             "gain": it.get("gain", "unknown"),
         })
     return out
@@ -182,8 +236,10 @@ def _normalize_flaw(f: dict) -> dict:
 
 
 def _batch_validate(allowed, convert_flaws: bool = False):
-    kinds = allowed if isinstance(allowed, dict) else {}
-    allowed_ids = set(allowed)
+    meta: dict[str, dict] = {}
+    for pid, v in (allowed.items() if isinstance(allowed, dict) else []):
+        meta[str(pid)] = v if isinstance(v, dict) else {"kind": str(v or ""), "disposition": ""}
+    allowed_ids = set(meta)
 
     def validate(data: dict) -> list[str]:
         errs: list[str] = []
@@ -209,12 +265,19 @@ def _batch_validate(allowed, convert_flaws: bool = False):
                 errs.append(f"问题重复处理: {pid}")
             seen.add(pid)
             sol_type = _norm_sol_type(s.get("type"))
+            info = meta.get(pid, {})
+            kind = str(info.get("kind") or "")
+            disposition = str(info.get("disposition") or "").lower()
             if sol_type not in _SOL_TYPES:
                 errs.append(f"solutions[{i}].type 必须是 {'|'.join(sorted(_SOL_TYPES))}")
-            elif kinds.get(pid) in _TYPE_RULES and sol_type not in _TYPE_RULES[kinds[pid]]:
+            elif kind in _TYPE_RULES and sol_type not in _TYPE_RULES[kind]:
                 errs.append(
-                    f"solutions[{i}]: {kinds[pid]} 只能使用 "
-                    f"{'|'.join(sorted(_TYPE_RULES[kinds[pid]]))}，收到 {sol_type}"
+                    f"solutions[{i}]: {kind} 只能使用 "
+                    f"{'|'.join(sorted(_TYPE_RULES[kind]))}，收到 {sol_type}"
+                )
+            elif kind == "useless_function" and disposition in ("delete", "rewrite") and sol_type != disposition:
+                errs.append(
+                    f"solutions[{i}]: S2 判定该无用功能应 {disposition}，收到 {sol_type}"
                 )
             targets = s.get("targets")
             if not isinstance(targets, list) or not targets:
@@ -271,7 +334,10 @@ def _ask_batch(
     client, problems, sources, raw_dir, tag, hints="", missing_only=False, all_brief="",
     convert_flaws: bool = False,
 ) -> tuple[list, list]:
-    allowed = {p["problem_id"]: str(p.get("kind") or "") for p in problems}
+    allowed = {
+        p["problem_id"]: {"kind": str(p.get("kind") or ""), "disposition": str(p.get("disposition") or "")}
+        for p in problems
+    }
     snippets = []
     for p in problems:
         where = p.get("where", "")

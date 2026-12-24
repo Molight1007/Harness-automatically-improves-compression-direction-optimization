@@ -95,7 +95,17 @@ def _stage_s2(client, sources, s1, out, raw_dir, s0=None):
     data = impl_mod.build(client, s1, sources, raw_dir, harness_map=s0)
     v3util.save_json(out / "02_impl_findings.json", data)
     (out / "02_impl_findings.md").write_text(impl_mod.markdown(data), encoding="utf-8")
-    print(f"stage S2: {len(data['inefficiencies'])} inefficiency finding(s)")
+    scores = data.get("function_scores") or {}
+    if scores:
+        v3util.save_json(out / "02_impl_scores.json", scores)
+    dist: dict[str, int] = {}
+    for v in scores.values():
+        key = str(v.get("impl_score"))
+        dist[key] = dist.get(key, 0) + 1
+    print(
+        f"stage S2: {len(scores)} scored function(s), "
+        f"{len(data['inefficiencies'])} inefficiency finding(s), score_dist={dict(sorted(dist.items()))}"
+    )
     return data
 
 

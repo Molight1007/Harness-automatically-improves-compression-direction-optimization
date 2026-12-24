@@ -263,3 +263,53 @@ def test_rewrite_uses_k_save_share_when_larger_than_time_share(tmp_path):
     neg = score.build_priority(_map(), root=root, findings=findings,
                                gains={"I1": {"k_save": -8, "t_save_frac": 0.0, "l_save_frac": 0.0}})
     assert neg["issues"][0]["benefit"] == 0.0 and neg["issues"][0]["benefit_source"] == "unmeasured"
+
+
+def test_rewrite_weight_and_floor_follow_impl_score_but_delete_stays_one(tmp_path):
+    findings = {
+        "function_scores": {
+            "F1": {"impl_score": 2, "score_basis": "差"},
+            "F2": {"impl_score": 9, "score_basis": "好"},
+            "F3": {"impl_score": 4, "score_basis": "中", "disposition": "rewrite"},
+        },
+        "inefficiencies": [
+            {"id": "I1", "function_id": "F1", "kind": "costly", "where": "tools/t.py:10-20", "what": "x", "why": "y"},
+            {"id": "I2", "function_id": "F2", "kind": "costly", "where": "tools/t.py:21-30", "what": "x", "why": "y"},
+        ],
+    }
+    audit = {
+        "functions": [{"id": "F3", "where": ["coding_agent.py:5-10"], "code_blocks": []}],
+        "useless": [{"id": "U1", "where": "coding_agent.py:5-10", "verdict": "unwired"}],
+    }
+    data = score.build_priority(_map(), root=_root(tmp_path), audit=audit, findings=findings)
+    i1 = next(x for x in data["issues"] if x["issue_id"] == "I1")
+    i2 = next(x for x in data["issues"] if x["issue_id"] == "I2")
+    assert i1["impl_score"] == 2 and abs(i1["impl_weight"] - 1.4) < 1e-9
+    assert i2["impl_score"] == 9 and abs(i2["impl_weight"] - 1.05) < 1e-9
+    assert i1["benefit_source"] == "llm_score_floor" and abs(i1["benefit"] - 0.008) < 1e-9
+    assert i2["benefit_source"] == "llm_score_floor" and abs(i2["benefit"] - 0.001) < 1e-9
+    assert i1["queue"] == "modify" and i1["queue_rank"] == 1 and i2["queue_rank"] == 2
+    expect = round(i1["tau"] * i1["confidence"] * i1["benefit"] * i1["impl_weight"] / (1 + i1["rho"]), 6)
+    assert abs(i1["score"] - expect) < 1e-6 and i1["score"] > i2["score"]
+    assert score._impl_weight(None) == 1.0 and score._impl_weight(10) == 1.0
+    assert score._score_floor(None) == 0.0 and score._score_floor(10) == 0.0
+
+
+def test_s1_useless_disposition_rewrite_moves_issue_to_modify_queue(tmp_path):
+    audit = {
+        "functions": [{"id": "F1", "where": ["coding_agent.py:5-10"], "code_blocks": []}],
+        "useless": [{"id": "U1", "name": "loop", "where": "coding_agent.py:5-10", "verdict": "superseded"}],
+    }
+    findings = {"function_scores": {"F1": {"impl_score": 4, "score_basis": "b", "disposition": "rewrite"}}}
+    gains = {"U1": {"k_save": 0, "t_save_frac": 0.03, "l_save_frac": 0.0}}
+    data = score.build_priority(_map(), root=_root(tmp_path), audit=audit,
+                                findings=findings, gains=gains)
+    x = data["issues"][0]
+    assert x["action"] == "rewrite" and x["queue"] == "modify"
+    assert x["impl_score"] == 4 and abs(x["impl_weight"] - 1.3) < 1e-9
+    assert abs(x["benefit"] - 0.03) < 1e-6 and x["benefit_source"] == "llm_est"
+    plain = score.build_priority(_map(), root=_root(tmp_path), audit=audit)
+    assert plain["issues"][0]["action"] == "delete" and plain["issues"][0]["impl_weight"] == 1.0
+    keep = score.build_priority(_map(), root=_root(tmp_path), audit=audit, findings={
+        "function_scores": {"F1": {"impl_score": 4, "score_basis": "b", "disposition": "delete"}}})
+    assert keep["issues"][0]["action"] == "delete" and keep["issues"][0]["impl_weight"] == 1.0
