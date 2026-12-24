@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from pathlib import Path
 
 from squeeze import v3util
@@ -210,6 +211,25 @@ def _diff_segments(diff: str, limit: int) -> list[str]:
     return segments or [diff]
 
 
+_SYMBOL_DEF = re.compile(r"^(?:async\s+def|def|class)\s+([A-Za-z_]\w*)")
+
+
+def _segment_brief(seg: str) -> dict:
+    """Files touched and defs/classes removed in one segment, for cross-segment context."""
+    files: list[str] = []
+    removed: list[str] = []
+    for line in seg.splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split()
+            if parts:
+                files.append(parts[-1].removeprefix("b/"))
+        elif line.startswith("-") and not line.startswith("---"):
+            m = _SYMBOL_DEF.match(line[1:].strip())
+            if m:
+                removed.append(m.group(1))
+    return {"files": sorted(set(files)), "removed_symbols": sorted(set(removed))}
+
+
 def _ask_overall(client, briefs: list[dict], body: str, note: str, tag: str, raw_dir: Path) -> dict:
     """One overall-critic call over `body`; raises v3util.StageError when no valid answer."""
     user = "已应用的方案：\n" + json.dumps(briefs, ensure_ascii=False, indent=1)
@@ -249,12 +269,18 @@ def review_overall(
             return {"verdict": "no_verdict", "reason": f"整体审查未完成（调用或校验失败）：{exc}",
                     "suggested_fix": "none", "skipped": False, "segments": 1, "done": 0}
         return {**out, "skipped": False, "segments": 1, "done": 1}
+    seen: list[dict] = []
     done = 0
     for i, seg in enumerate(segments, 1):
         note = (
             f"总 diff 超过上限，已切成 {total} 段依次审查；当前是第 {i}/{total} 段。"
             f"此前 {i - 1} 段已审且未发现问题，后续段在下一轮。只看本段以及与已审部分的相互影响。"
         )
+        if seen:
+            note += (
+                "\n前序各段改动摘要（改到的文件与被删除的函数/类，用来看跨段依赖或重复删除）：\n"
+                + json.dumps(seen, ensure_ascii=False)
+            )
         try:
             out = _ask_overall(client, briefs, seg, note, f"review-overall-s{i}", raw_dir)
         except v3util.StageError as exc:
@@ -263,6 +289,7 @@ def review_overall(
         if out["verdict"] == "reject":
             return {**out, "reason": f"第 {i}/{total} 段：{out['reason']}",
                     "skipped": False, "segments": total, "done": i}
+        seen.append({"segment": i, **_segment_brief(seg)})
         done = i
     return {"verdict": "allow", "reason": f"总 diff 分 {total} 段审查，全部通过",
             "suggested_fix": "none", "skipped": False, "segments": total, "done": total}

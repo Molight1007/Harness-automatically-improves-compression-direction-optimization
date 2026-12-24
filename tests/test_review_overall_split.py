@@ -47,6 +47,8 @@ def test_long_diff_is_split_and_all_segments_reviewed(tmp_path):
     assert len(client.calls) == out["segments"]
     assert all("段" in c["user"] for c in client.calls)
     assert "当前是第 1/" in client.calls[0]["user"]
+    assert "前序各段改动摘要" not in client.calls[0]["user"]
+    assert "前序各段改动摘要" in client.calls[1]["user"] and "m0.py" in client.calls[1]["user"]
 
 
 def test_reject_in_one_segment_stops_and_reverts_decision(tmp_path):
