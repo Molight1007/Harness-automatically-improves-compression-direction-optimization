@@ -237,8 +237,11 @@ def _normalize_flaw(f: dict) -> dict:
 
 def _batch_validate(allowed, convert_flaws: bool = False):
     meta: dict[str, dict] = {}
-    for pid, v in (allowed.items() if isinstance(allowed, dict) else []):
-        meta[str(pid)] = v if isinstance(v, dict) else {"kind": str(v or ""), "disposition": ""}
+    if isinstance(allowed, dict):
+        for pid, v in allowed.items():
+            meta[str(pid)] = v if isinstance(v, dict) else {"kind": str(v or ""), "disposition": ""}
+    else:
+        meta = {str(pid): {"kind": "", "disposition": ""} for pid in (allowed or [])}
     allowed_ids = set(meta)
 
     def validate(data: dict) -> list[str]:

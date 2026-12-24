@@ -281,7 +281,8 @@ def test_rewrite_weight_and_floor_follow_impl_score_but_delete_stays_one(tmp_pat
         "functions": [{"id": "F3", "where": ["coding_agent.py:5-10"], "code_blocks": []}],
         "useless": [{"id": "U1", "where": "coding_agent.py:5-10", "verdict": "unwired"}],
     }
-    data = score.build_priority(_map(), root=_root(tmp_path), audit=audit, findings=findings)
+    root = _root(tmp_path)
+    data = score.build_priority(_map(), root=root, audit=audit, findings=findings)
     i1 = next(x for x in data["issues"] if x["issue_id"] == "I1")
     i2 = next(x for x in data["issues"] if x["issue_id"] == "I2")
     assert i1["impl_score"] == 2 and abs(i1["impl_weight"] - 1.4) < 1e-9
@@ -302,14 +303,15 @@ def test_s1_useless_disposition_rewrite_moves_issue_to_modify_queue(tmp_path):
     }
     findings = {"function_scores": {"F1": {"impl_score": 4, "score_basis": "b", "disposition": "rewrite"}}}
     gains = {"U1": {"k_save": 0, "t_save_frac": 0.03, "l_save_frac": 0.0}}
-    data = score.build_priority(_map(), root=_root(tmp_path), audit=audit,
+    root = _root(tmp_path)
+    data = score.build_priority(_map(), root=root, audit=audit,
                                 findings=findings, gains=gains)
     x = data["issues"][0]
     assert x["action"] == "rewrite" and x["queue"] == "modify"
     assert x["impl_score"] == 4 and abs(x["impl_weight"] - 1.3) < 1e-9
     assert abs(x["benefit"] - 0.03) < 1e-6 and x["benefit_source"] == "llm_est"
-    plain = score.build_priority(_map(), root=_root(tmp_path), audit=audit)
+    plain = score.build_priority(_map(), root=root, audit=audit)
     assert plain["issues"][0]["action"] == "delete" and plain["issues"][0]["impl_weight"] == 1.0
-    keep = score.build_priority(_map(), root=_root(tmp_path), audit=audit, findings={
+    keep = score.build_priority(_map(), root=root, audit=audit, findings={
         "function_scores": {"F1": {"impl_score": 4, "score_basis": "b", "disposition": "delete"}}})
     assert keep["issues"][0]["action"] == "delete" and keep["issues"][0]["impl_weight"] == 1.0
