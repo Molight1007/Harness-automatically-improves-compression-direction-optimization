@@ -79,6 +79,8 @@ def _dynamic_guard(path: str, graph: depgraph.Graph) -> str:
     dirname = path.rsplit("/", 1)[0] if "/" in path else ""
     if dirname in graph.dynamic_dirs:
         return f"directory {dirname}/ loads modules at runtime"
+    if dirname in graph.dynamic_open_dirs:
+        return f"directory {dirname}/ has dynamic loads with unknown targets"
     return ""
 
 

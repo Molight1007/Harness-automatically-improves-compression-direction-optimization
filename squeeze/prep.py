@@ -114,7 +114,7 @@ def collect_tests(root: Path, limit: int = 400) -> list[str]:
 
 
 def build_index(sources: dict[str, str], entries: list[str], tests: list[str] | None = None) -> dict:
-    """Global index: files, symbols, K, imports, unreachable files, dynamic dirs, test names."""
+    """Global index: files, symbols, K, imports, unreachable files, dynamic sites, test names."""
     g = depgraph.build(sources)
     files: dict[str, dict] = {}
     for path, text in sources.items():
@@ -131,11 +131,19 @@ def build_index(sources: dict[str, str], entries: list[str], tests: list[str] | 
             "imported_by": list(g.reverse.get(path, ())),
         }
     reachable = depgraph.closure(g, entries)
+    open_dirs = set(g.dynamic_open_dirs)
+
+    def _open_dir(p: str) -> bool:
+        return (p.rsplit("/", 1)[0] if "/" in p else "") in open_dirs
+
     return {
         "entries": list(entries),
         "files": files,
-        "orphan_files": sorted(p for p in sources if p not in reachable),
+        "orphan_files": sorted(p for p in sources if p not in reachable and not _open_dir(p)),
         "dynamic_dirs": sorted(g.dynamic_dirs),
+        "dynamic_open_dirs": sorted(open_dirs),
+        "dynamic_open_files": sorted(p for p in sources if p not in reachable and _open_dir(p)),
+        "dynamic_refs": g.dynamic_refs,
         "tests": list(tests or []),
     }
 

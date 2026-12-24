@@ -780,12 +780,12 @@ def cmd_compress(args: argparse.Namespace) -> int:
         applied_solutions = [sol for sol, r in zip(ordered, results) if r.get("applied")]
         try:
             overall = review.review_overall(client, applied_solutions, edit_diff_text, out / "raw")
-        except v3util.StageError as exc:
+        except Exception as exc:  # noqa: BLE001 - 审查没做完不能当成通过
             overall = {
-                "verdict": "allow", "reason": f"整体审查调用失败，未拦截：{exc}",
-                "suggested_fix": "none", "skipped": True,
+                "verdict": "no_verdict", "reason": f"整体审查调用失败，未通过：{exc}",
+                "suggested_fix": "none", "skipped": False,
             }
-        if overall.get("verdict") == "reject":
+        if overall.get("verdict") != "allow":
             patch.restore(root, out / "backup")
             status = "reverted_overall_review"
             for r in results:

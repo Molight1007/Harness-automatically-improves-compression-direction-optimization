@@ -5,16 +5,22 @@ Two facts this module exists to prevent:
   - a file that only tests import is not a product file.
 Both were real mistakes in the autoCode cleanup (2.4% dead code, 848 lines of
 dynamically loaded tools nearly deleted).
+
+Dynamic loads are scanned in every program file, not only `__init__.py`: a site whose
+target cannot be pinned statically keeps its directory alive and out of hard evidence.
 """
 
 from __future__ import annotations
 
 import ast
+import fnmatch
+import posixpath
 import re
 from dataclasses import dataclass, field
 from typing import Sequence
 
 _DYNAMIC_IMPORT = re.compile(r"import_module|__import__|glob\(")
+_LITERAL = re.compile(r"""['"]([^'"\n]{1,120})['"]""")
 
 
 @dataclass
@@ -23,10 +29,66 @@ class Graph:
     reverse: dict[str, tuple[str, ...]]
     unresolved: list[tuple[str, str]] = field(default_factory=list)
     dynamic_dirs: set[str] = field(default_factory=set)
+    dynamic_refs: list[dict] = field(default_factory=list)
+    dynamic_keep: set[str] = field(default_factory=set)
+    dynamic_open_dirs: set[str] = field(default_factory=set)
 
 
 def _module_name(path: str) -> str:
     return path[:-3].replace("/", ".") if path.endswith(".py") else path.replace("/", ".")
+
+
+def _dirname(path: str) -> str:
+    return path.rsplit("/", 1)[0] if "/" in path else ""
+
+
+def _literal_hits(literal: str, base_dir: str, sources: dict[str, str]) -> set[str]:
+    """Files a dynamic-loading string literal can refer to (best effort; empty when unknown)."""
+    s = literal.strip().replace("\\", "/")
+    if not s:
+        return set()
+    if any(ch in s for ch in "*?["):
+        pattern = s.rsplit("/", 1)[-1]
+        d = base_dir
+        if "/" in s:
+            head = s.rsplit("/", 1)[0]
+            d = posixpath.normpath(posixpath.join(base_dir, head) if base_dir else head)
+            d = "" if d == "." else d
+        return {
+            p for p in sources
+            if _dirname(p) == d and fnmatch.fnmatch(p.rsplit("/", 1)[-1], pattern)
+        }
+    cand = s[:-3] if s.endswith(".py") else s
+    if cand.startswith("__") and cand.endswith("__"):
+        return set()
+    tail = "/".join(x for x in cand.replace(".", "/").split("/") if x)
+    if not tail:
+        return set()
+    hits = {
+        p for p in sources
+        if p[:-3] == tail or p[:-3].endswith("/" + tail) or p[:-3].startswith(tail + "/")
+    }
+    if not hits and "/" not in tail:
+        hits = {p for p in sources if p.rsplit("/", 1)[-1][:-3] == tail}
+    return hits
+
+
+def _dynamic_sites(path: str, text: str, sources: dict[str, str]) -> list[dict]:
+    """Runtime-loading lines in one file plus the files their literals can reach."""
+    out: list[dict] = []
+    base_dir = _dirname(path)
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#") or not _DYNAMIC_IMPORT.search(line):
+            continue
+        literals = _LITERAL.findall(line)
+        hits: set[str] = set()
+        for lit in literals:
+            hits |= _literal_hits(lit, base_dir, sources)
+        out.append({
+            "path": path, "line": lineno, "literals": literals,
+            "hits": sorted(hits), "resolved": bool(hits),
+        })
+    return out
 
 
 def _resolve(module: str, path: str, known: dict[str, str]) -> str | None:
@@ -58,11 +120,14 @@ def _resolve(module: str, path: str, known: dict[str, str]) -> str | None:
 
 
 def build(sources: dict[str, str]) -> Graph:
-    """Parse imports; a directory whose __init__ loads modules dynamically is kept alive."""
+    """Parse imports and dynamic loads in every file; unresolved sites keep a dir live."""
     known = {_module_name(p): p for p in sources}
     forward: dict[str, list[str]] = {p: [] for p in sources}
     unresolved: list[tuple[str, str]] = []
     dynamic_dirs: set[str] = set()
+    dynamic_refs: list[dict] = []
+    dynamic_keep: set[str] = set()
+    dynamic_open_dirs: set[str] = set()
 
     for path, text in sources.items():
         try:
@@ -70,9 +135,20 @@ def build(sources: dict[str, str]) -> Graph:
         except SyntaxError:
             unresolved.append((path, "<syntax-error>"))
             continue
-        dirname = path.rsplit("/", 1)[0] if "/" in path else ""
-        if path.endswith("__init__.py") and _DYNAMIC_IMPORT.search(text):
-            dynamic_dirs.add(dirname)
+        dirname = _dirname(path)
+        sites = _dynamic_sites(path, text, sources)
+        for site in sites:
+            if site["hits"]:
+                dynamic_keep.update(site["hits"])
+                dynamic_open_dirs.update(_dirname(p) for p in site["hits"])
+            else:
+                # Target only known at runtime: keep the caller's directory alive and non-hard.
+                dynamic_keep.update(p for p in sources if _dirname(p) == dirname)
+                dynamic_open_dirs.add(dirname)
+        if sites:
+            dynamic_refs.extend(sites)
+            if path.endswith("__init__.py"):
+                dynamic_dirs.add(dirname)
 
         for node in ast.walk(tree):
             names: list[str] = []
@@ -103,12 +179,15 @@ def build(sources: dict[str, str]) -> Graph:
         reverse={p: tuple(sorted(c)) for p, c in reverse.items()},
         unresolved=unresolved,
         dynamic_dirs=dynamic_dirs,
+        dynamic_refs=dynamic_refs,
+        dynamic_keep=dynamic_keep,
+        dynamic_open_dirs=dynamic_open_dirs,
     )
 
 
 def closure(graph: Graph, entries: Sequence[str]) -> set[str]:
-    """Files reachable from the given entry points."""
-    seen: set[str] = set()
+    """Files reachable from entry points, plus files kept alive by dynamic loads."""
+    seen: set[str] = set(graph.dynamic_keep)
     stack = [e for e in entries if e in graph.forward]
     while stack:
         path = stack.pop()
@@ -120,6 +199,13 @@ def closure(graph: Graph, entries: Sequence[str]) -> set[str]:
             seen.update(p for p in graph.forward if p.rsplit("/", 1)[0] == path.rsplit("/", 1)[0])
             continue
         stack.extend(t for t in graph.forward[path] if t not in seen)
+    # Importing pkg.mod also runs pkg/__init__.py, so a reached package keeps its initialiser.
+    for path in list(seen):
+        parts = path.split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            init = "/".join(parts[:i]) + "/__init__.py"
+            if init in graph.forward:
+                seen.add(init)
     return seen
 
 

@@ -148,21 +148,76 @@ def review_change(
     }
 
 
-def review_overall(
-    client, applied_solutions: list[dict], diff: str, raw_dir: Path
-) -> dict:
-    """One critic call over the cumulative diff of all applied solutions (cross-change check)."""
-    briefs = [
-        {k: s.get(k) for k in ("problem_id", "type", "change", "contract", "targets")}
-        for s in applied_solutions
-    ]
-    body = diff if len(diff) <= 30000 else diff[:30000] + "\n...（总 diff 过长，只给前 30000 字符）"
-    user = (
-        "已应用的方案：\n" + json.dumps(briefs, ensure_ascii=False, indent=1)
-        + "\n\n合并后的总 diff：\n```diff\n" + body + "\n```\n\n只输出 JSON。"
-    )
+_OVERALL_DIFF_LIMIT = 30000
+
+
+def _split_diff(diff: str) -> list[str]:
+    """Split a unified diff into file chunks on `diff --git` headers."""
+    chunks: list[str] = []
+    cur: list[str] = []
+    for line in diff.splitlines(keepends=True):
+        if line.startswith("diff --git ") and cur:
+            chunks.append("".join(cur))
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        chunks.append("".join(cur))
+    return chunks or [diff]
+
+
+def _split_oversized(chunk: str, limit: int) -> list[str]:
+    """Split one oversized file chunk on hunk headers; hard-split a single huge hunk."""
+    units: list[str] = []
+    cur: list[str] = []
+    for line in chunk.splitlines(keepends=True):
+        if line.startswith("@@ ") and cur:
+            units.append("".join(cur))
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        units.append("".join(cur))
+    parts: list[str] = []
+    for unit in units:
+        while len(unit) > limit:
+            parts.append(unit[:limit])
+            unit = unit[limit:]
+        if unit:
+            parts.append(unit)
+    return parts
+
+
+def _diff_segments(diff: str, limit: int) -> list[str]:
+    """Pack the whole diff into complete segments, each no longer than `limit` characters."""
+    if len(diff) <= limit:
+        return [diff]
+    pieces: list[str] = []
+    for chunk in _split_diff(diff):
+        if len(chunk) <= limit:
+            pieces.append(chunk)
+        else:
+            pieces.extend(_split_oversized(chunk, limit))
+    segments: list[str] = []
+    cur = ""
+    for piece in pieces:
+        if cur and len(cur) + len(piece) > limit:
+            segments.append(cur)
+            cur = ""
+        cur += piece
+    if cur:
+        segments.append(cur)
+    return segments or [diff]
+
+
+def _ask_overall(client, briefs: list[dict], body: str, note: str, tag: str, raw_dir: Path) -> dict:
+    """One overall-critic call over `body`; raises v3util.StageError when no valid answer."""
+    user = "已应用的方案：\n" + json.dumps(briefs, ensure_ascii=False, indent=1)
+    if note:
+        user += "\n\n" + note
+    user += "\n\n合并后的总 diff：\n```diff\n" + body + "\n```\n\n只输出 JSON。"
     data = v3util.ask_valid(
-        client, _SYSTEM_OVERALL, user, tag="review-overall", raw_dir=raw_dir, stage="s4",
+        client, _SYSTEM_OVERALL, user, tag=tag, raw_dir=raw_dir, stage="s4",
         validate=_validate, max_tokens=2000,
     )
     return {
@@ -170,3 +225,44 @@ def review_overall(
         "reason": str(data.get("reason") or "").strip(),
         "suggested_fix": str(data.get("suggested_fix") or "").strip(),
     }
+
+
+def review_overall(
+    client, applied_solutions: list[dict], diff: str, raw_dir: Path,
+    limit: int = _OVERALL_DIFF_LIMIT,
+) -> dict:
+    """Overall cross-change critic; long diffs are reviewed in complete segments.
+
+    Only an explicit allow passes. A failed or incomplete review returns verdict
+    `no_verdict` (never allow), so the caller reverts instead of keeping the change.
+    """
+    briefs = [
+        {k: s.get(k) for k in ("problem_id", "type", "change", "contract", "targets")}
+        for s in applied_solutions
+    ]
+    segments = _diff_segments(diff, max(1000, int(limit)))
+    total = len(segments)
+    if total == 1:
+        try:
+            out = _ask_overall(client, briefs, segments[0], "", "review-overall", raw_dir)
+        except v3util.StageError as exc:
+            return {"verdict": "no_verdict", "reason": f"整体审查未完成（调用或校验失败）：{exc}",
+                    "suggested_fix": "none", "skipped": False, "segments": 1, "done": 0}
+        return {**out, "skipped": False, "segments": 1, "done": 1}
+    done = 0
+    for i, seg in enumerate(segments, 1):
+        note = (
+            f"总 diff 超过上限，已切成 {total} 段依次审查；当前是第 {i}/{total} 段。"
+            f"此前 {i - 1} 段已审且未发现问题，后续段在下一轮。只看本段以及与已审部分的相互影响。"
+        )
+        try:
+            out = _ask_overall(client, briefs, seg, note, f"review-overall-s{i}", raw_dir)
+        except v3util.StageError as exc:
+            return {"verdict": "no_verdict", "reason": f"整体审查第 {i}/{total} 段未完成：{exc}",
+                    "suggested_fix": "none", "skipped": False, "segments": total, "done": done}
+        if out["verdict"] == "reject":
+            return {**out, "reason": f"第 {i}/{total} 段：{out['reason']}",
+                    "skipped": False, "segments": total, "done": i}
+        done = i
+    return {"verdict": "allow", "reason": f"总 diff 分 {total} 段审查，全部通过",
+            "suggested_fix": "none", "skipped": False, "segments": total, "done": total}
