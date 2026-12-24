@@ -265,6 +265,25 @@ def test_rewrite_uses_k_save_share_when_larger_than_time_share(tmp_path):
     assert neg["issues"][0]["benefit"] == 0.0 and neg["issues"][0]["benefit_source"] == "unmeasured"
 
 
+def test_issues_in_protected_blocks_or_unmapped_are_excluded_not_scored(tmp_path):
+    audit = {"useless": [{"id": "U1", "where": "coding_agent.py:1-3", "verdict": "unwired"}]}
+    findings = {"inefficiencies": [
+        {"id": "I1", "kind": "costly", "where": "tools/t.py:10-20", "what": "x", "why": "y"},
+        {"id": "I2", "kind": "costly", "where": "missing.py:1-2", "what": "x", "why": "y"},
+    ]}
+    root = _root(tmp_path)
+    data = score.build_priority(_map(), root=root, audit=audit, findings=findings)
+    assert [x["issue_id"] for x in data["issues"]] == ["I1"]
+    dropped = {x["issue_id"]: x for x in data["excluded_issues"]}
+    assert set(dropped) == {"U1", "I2"}
+    assert "B03" in dropped["U1"]["reason"] and "保护" in dropped["U1"]["reason"]
+    assert "未定位" in dropped["I2"]["reason"]
+    again = score.build_priority(_map(), root=root, audit=audit, findings=findings)
+    assert data["freeze"]["priority_hash"] == again["freeze"]["priority_hash"]
+    md = score.markdown(data)
+    assert "未参与排序的问题" in md and "U1" in md and "I2" in md
+
+
 def test_rewrite_weight_and_floor_follow_impl_score_but_delete_stays_one(tmp_path):
     findings = {
         "function_scores": {

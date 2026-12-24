@@ -360,6 +360,7 @@ def build_priority(
     gain t/l share and k_save/k_base, else block share split, floored by 0.01*(10-score)/10.
     S1 useless cards whose S2 disposition is rewrite move to the modify queue.
     score = tau * confidence * benefit * weight / (1 + rho). alpha/goal/costs kept for API.
+    Issues inside protected/excluded blocks or outside every block are listed in excluded_issues.
     """
     goal = str(goal or "mix").lower()
     goal = goal if goal in GOALS else "mix"
@@ -374,17 +375,23 @@ def build_priority(
     spans_by_block = {str(b.get("id")): _atom_ranges(b, by_id) for b in blocks}
     cand_blocks: list[dict] = []
     excluded: list[dict] = []
+    skipped_blocks: dict[str, dict] = {}
     for b in blocks:
         layer = str(b.get("layer") or "")
         if b.get("status") != "candidate":
-            excluded.append({"block_id": b.get("id"), "name": b.get("name"), "layer": layer,
-                             "reason": f"状态 {b.get('status')}：保护块不参与打分"})
+            entry = {"block_id": b.get("id"), "name": b.get("name"), "layer": layer,
+                     "reason": f"状态 {b.get('status')}：保护块不参与打分"}
+            excluded.append(entry)
+            skipped_blocks[str(b.get("id"))] = entry
             continue
         if layer not in elements.SCORE_LAYERS:
-            excluded.append({"block_id": b.get("id"), "name": b.get("name"), "layer": layer,
-                             "reason": "L0 入口与配置为保护层，不参与打分"})
+            entry = {"block_id": b.get("id"), "name": b.get("name"), "layer": layer,
+                     "reason": "L0 入口与配置为保护层，不参与打分"}
+            excluded.append(entry)
+            skipped_blocks[str(b.get("id"))] = entry
             continue
         cand_blocks.append(b)
+    skip_blocks = [b for b in blocks if str(b.get("id")) in skipped_blocks]
 
     total_k = sum(int(b.get("features", {}).get("k_lines_nb") or 0) for b in cand_blocks)
     total_t = sum(int(b.get("features", {}).get("visible_tokens_est") or 0) for b in cand_blocks)
@@ -417,21 +424,35 @@ def build_priority(
         locs = loc_list(r["where"])
         mb = _match_block(locs, cand_blocks, spans_by_block)
         r["_block"] = mb
+        r["_skip_block"] = None if mb is not None else _match_block(locs, skip_blocks, spans_by_block)
         if r["action"] != "delete" and mb is not None:
             bid = str(mb.get("id"))
             rewrite_count[bid] = rewrite_count.get(bid, 0) + 1
 
     issues: list[dict] = []
+    excluded_issues: list[dict] = []
     for idx, r in enumerate(raw):
         locs = loc_list(r["where"])
         mb = r["_block"]
-        bid = str(mb.get("id")) if mb else ""
-        layer = str(mb.get("layer") or "") if mb else ""
+        action = r["action"]
+        sc = r.get("_score") or {}
+        if mb is None:
+            sb = r.get("_skip_block")
+            if sb is not None:
+                se = skipped_blocks[str(sb.get("id"))]
+                reason = f"位于保护/排除块 {se['block_id']}（{se['reason']}）"
+            else:
+                reason = "未定位到任何功能块：不参与排序"
+            excluded_issues.append({
+                "issue_id": r["issue_id"], "kind": r["kind"], "action": action,
+                "where": r["where"], "evidence": r["evidence"], "reason": reason,
+            })
+            continue
+        bid = str(mb.get("id"))
+        layer = str(mb.get("layer") or "")
         rho, risk_parts = risk_by_block.get(bid, (0.05, {}))
         hard = bool(bid and bid in hard_set)
         conf, conf_basis = _confidence(r["kind"], r["verdict"], hard)
-        action = r["action"]
-        sc = r.get("_score") or {}
         impl_score = sc.get("score")
         impl_weight = 1.0 if action == "delete" else _impl_weight(impl_score)
         target_k, k_ok = _measure_locs_k(root, locs)
@@ -545,7 +566,8 @@ def build_priority(
     ranking = [[x["issue_id"], x["queue"], x["score"], x["rank"], x["apply_order"]] for x in issues]
     freeze_src = json.dumps(
         {"map_hash": map_data.get("map_hash", ""), "params": params, "ranking": ranking,
-         "unassessed": [b["block_id"] for b in unassessed]},
+         "unassessed": [b["block_id"] for b in unassessed],
+         "excluded_issues": [x["issue_id"] for x in excluded_issues]},
         ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     )
     priority_hash = hashlib.sha256(freeze_src.encode("utf-8")).hexdigest()
@@ -565,6 +587,7 @@ def build_priority(
         "candidates": ranked_blocks,
         "unassessed": unassessed,
         "excluded": excluded,
+        "excluded_issues": excluded_issues,
         "freeze": {"priority_hash": priority_hash},
     }
 
@@ -579,8 +602,8 @@ def markdown(data: dict) -> str:
         f"- 目标：{p.get('goal', 'mix')}　λ={p.get('lambda', LAMBDA)}　{p.get('queue_policy', '')}",
         f"- k_before={h.get('k_before')}，候选块 K 合计={h.get('candidate_k_total')}，"
         f"候选可见 token 估算合计={h.get('candidate_tokens_est_total')}",
-        f"- 已排序问题 {len(data.get('issues', []))} 条；未评估块 {len(data.get('unassessed', []))} 个；"
-        f"保护/排除块 {len(data.get('excluded', []))} 个",
+        f"- 已排序问题 {len(data.get('issues', []))} 条；未参与排序问题 {len(data.get('excluded_issues', []))} 条；"
+        f"未评估块 {len(data.get('unassessed', []))} 个；保护/排除块 {len(data.get('excluded', []))} 个",
         "",
     ]
     for q, title in (("delete", "删除队列（无用/被取代/判定无效）"), ("modify", "改写队列（低效/重复/空耗）")):
@@ -610,4 +633,8 @@ def markdown(data: dict) -> str:
         lines += ["## 保护/排除块", ""]
         for e in data["excluded"]:
             lines.append(f"- {e['block_id']} {e['name']}（{e['layer']}）：{e['reason']}")
+    if data.get("excluded_issues"):
+        lines += ["", "## 未参与排序的问题（位于保护/排除块或块外）", ""]
+        for e in data["excluded_issues"]:
+            lines.append(f"- {e['issue_id']}（{e['action']}/{e['kind']}，{e['where']}）：{e['reason']}")
     return "\n".join(lines) + "\n"
