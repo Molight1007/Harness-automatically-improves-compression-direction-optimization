@@ -112,8 +112,9 @@ def hard_evidence(map_data: dict, index: dict) -> list[str]:
 def order_solutions(solutions: list[dict], priority: dict, map_data: dict) -> list[dict]:
     """Order solutions by their issue priority: rewrite/modify queue first, then delete queue.
 
-    _prio = tau(solution type) * issue.score_base (tau applied once); unmatched solutions go last.
-    Attaches _issue_id, _queue, _block_id, _tau, _prio; arrival breaks ties.
+    Matched solutions follow the issue's queue_rank (LLM evidence tier first, then score);
+    unmatched ones go last and rank by tau*block score. Attaches _issue_id, _queue, _block_id,
+    _tau, _prio, _qrank; arrival breaks ties.
     """
     issues = {str(x.get("issue_id")): x for x in priority.get("issues", []) if isinstance(x, dict)}
     blocks = {str(c.get("block_id")): c for c in priority.get("candidates", []) if isinstance(c, dict)}
@@ -131,20 +132,26 @@ def order_solutions(solutions: list[dict], priority: dict, map_data: dict) -> li
             queue = "delete" if str(sol.get("type") or "").lower() == "delete" else "modify"
             base = float(issue.get("score_base") or 0.0)
             prio = tau * base
+            qrank = int(issue.get("queue_rank") or 0)
         else:
             bid = str(block_of_solution(sol, map_data, bases) or "")
             queue = "other"
             base = bases.get(bid, 0.0) if bid else 0.0
             prio = tau * base if base > 0 else -1.0
+            qrank = 0
         item["_issue_id"] = pid if issue else ""
         item["_queue"] = queue
         item["_block_id"] = bid
         item["_tau"] = tau
         item["_prio"] = round(prio, 6)
+        item["_qrank"] = qrank
         item["_arrival"] = i
         out.append(item)
     qorder = {"modify": 0, "delete": 1, "other": 2}
-    out.sort(key=lambda x: (qorder.get(str(x.get("_queue")), 2), -float(x.get("_prio") or 0.0),
+    out.sort(key=lambda x: (qorder.get(str(x.get("_queue")), 2),
+                            0 if x.get("_issue_id") else 1,
+                            int(x.get("_qrank") or 0),
+                            -float(x.get("_prio") or 0.0),
                             int(x.get("_arrival") or 0)))
     return out
 

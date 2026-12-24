@@ -1,10 +1,9 @@
 """Issue-level evidence ranking for a v3 harness map (pure program, no model calls).
 
-Only S1/S2 findings become ranked issues; no-evidence blocks are listed as unassessed and are
-never scored by block size. Delete uses program-measured target K and weight 1; rewrite uses
-measured waste or an optional LLM gain estimate (max of t/l share and k_save/k_base), is
-weighted by the S2 implementation score (weight 1.0 at score 10 up to 1.5 at score 0), and
-falls back to a score-based benefit floor (0.01 * (10-score)/10) when no gain is given.
+Priority is set by the LLM judgments (S1 verdict, S2 severity and impl_score):
+score = tau * E * impl_weight / (1 + rho), ranked tier-first by E. Delete uses weight 1;
+rewrite uses weight 1 + 0.5*(10-impl_score)/10 from S2. Program-measured K and S3 gain
+estimates are kept as report-only columns and never enter the score.
 Anchors: docs/打分标准与评分细则_定稿v5_20261221.md §3.
 """
 
@@ -32,7 +31,10 @@ RISK_WEIGHTS: dict[str, dict[str, float]] = {
     "L6": {"test": 0.30, "critical": 0.05, "contract": 0.05, "exposure": 0.05, "couple": 0.20, "nocover": 0.35},
 }
 
-_STRONG_VERDICTS = {"superseded", "unwired", "unreachable"}
+EVIDENCE_WEIGHTS: dict[str, float] = {
+    "hard": 1.00, "superseded": 0.90, "unreachable": 0.90, "unwired": 0.80, "low_value": 0.55,
+}
+SEVERITY_WEIGHTS: dict[str, float] = {"high": 1.00, "medium": 0.60, "low": 0.30}
 
 
 def _clip(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
@@ -182,19 +184,22 @@ def _norm_action(value, default: str) -> str:
     return s if s in ACTION_WEIGHTS else default
 
 
-def _confidence(kind: str, verdict: str, hard: bool) -> tuple[float, str]:
+def _evidence(kind: str, verdict: str, severity: str, hard: bool) -> tuple[float, str]:
+    """LLM evidence weight E: S1 verdict for useless items, S2 severity otherwise (hard = 1.0).
+
+    Missing/unknown severity defaults to medium; ``verdict`` defaults to unwired.
+    """
     if hard:
-        return 0.90, "程序硬证据(整块不可达)"
+        return EVIDENCE_WEIGHTS["hard"], "程序硬证据(整块不可达)"
     if kind == "useless_function":
-        v = (verdict or "unwired").lower()
-        if v in _STRONG_VERDICTS:
-            return 0.75, f"S1 {v}（已被取代/未接线）"
-        return 0.60, f"S1 {v or 'unwired'}"
-    if kind in NOOP_KINDS:
-        return 0.75, f"S2 {kind}（判定恒真或与结果无关）"
+        v = (verdict or "unwired").strip().lower()
+        return EVIDENCE_WEIGHTS.get(v, EVIDENCE_WEIGHTS["unwired"]), f"S1 {v}"
     if kind == "low_value":
-        return 0.60, "S1 low_value"
-    return 0.60, f"S2 {kind or 'inefficiency'}"
+        return EVIDENCE_WEIGHTS["low_value"], "S1 low_value"
+    s = (severity or "").strip().lower()
+    if s not in SEVERITY_WEIGHTS:
+        s = "medium"
+    return SEVERITY_WEIGHTS[s], f"S2 severity={s}"
 
 
 def _load_scores(findings: dict | None) -> dict[str, dict]:
@@ -272,13 +277,6 @@ def _impl_weight(score: int | None) -> float:
     return round(1.0 + 0.5 * (10 - int(score)) / 10.0, 4)
 
 
-def _score_floor(score: int | None) -> float:
-    """Benefit floor for a rewrite without a gain estimate: 0 at score 10 up to 0.01 at score 0."""
-    if score is None:
-        return 0.0
-    return round(0.01 * (10 - int(score)) / 10.0, 6)
-
-
 def _score_entry(r: dict, scores: dict[str, dict], cards: dict[str, list[tuple[str, int, int]]]) -> dict | None:
     fid = str(r.get("function_id") or "")
     if fid:
@@ -326,6 +324,7 @@ def _collect_raw(audit: dict | None, findings: dict | None) -> list[dict]:
             "action": _norm_action(it.get("action"), default_action), "source": "S2",
             "evidence": str(it.get("what") or ""), "why": str(it.get("why") or ""),
             "replaced_by": "", "function_id": str(it.get("function_id") or ""),
+            "severity": str(it.get("severity") or "").strip().lower(),
         })
     return raw
 
@@ -355,13 +354,14 @@ def build_priority(
 ) -> dict:
     """Rank S1/S2 issues, not blocks; no-evidence blocks stay unassessed.
 
-    Delete: weight 1, benefit = program-measured K share. Rewrite: weight = 1 + 0.5*(10-score)/10
-    from S2 impl_score (unscored = 1); benefit = measured waste_frac, else max of the issue's own
-    gain t/l share and k_save/k_base (resource-equivalent estimates are labelled llm_resource),
-    else block share split, floored by 0.01*(10-score)/10. S1 useless items always stay in the
-    delete queue; S2's card-level disposition is recorded as card_disposition and never flips the
-    item's action. Issues inside protected blocks or outside every block are listed in
-    excluded_issues. score = tau * confidence * benefit * weight / (1 + rho).
+    Priority comes from the LLM judgments: evidence E is S1's verdict for useless items and
+    S2's severity for inefficiency items (hard unreachable blocks = 1.0), and ranking is
+    tier-first by E. Within a tier score = tau * E * impl_weight / (1 + rho), where the rewrite
+    weight is 1 + 0.5*(10-impl_score)/10 from S2 and deletes stay at 1.0. Program-measured K,
+    measured waste and S3 gain estimates are report-only fields (benefit/benefit_source) and
+    never enter the score. S1 useless items always stay in the delete queue; S2's card-level
+    disposition is recorded as card_disposition and never flips the item's action. Issues
+    inside protected blocks or outside every block are listed in excluded_issues.
     """
     goal = str(goal or "mix").lower()
     goal = goal if goal in GOALS else "mix"
@@ -445,7 +445,10 @@ def build_priority(
         layer = str(mb.get("layer") or "")
         rho, risk_parts = risk_by_block.get(bid, (0.05, {}))
         hard = bool(bid and bid in hard_set)
-        conf, conf_basis = _confidence(r["kind"], r["verdict"], hard)
+        ev, ev_basis = _evidence(r["kind"], r["verdict"], str(r.get("severity") or ""), hard)
+        severity = str(r.get("severity") or "").strip().lower()
+        if r["source"] == "S2" and severity not in SEVERITY_WEIGHTS:
+            severity = "medium"
         impl_score = sc.get("score")
         impl_weight = 1.0 if action == "delete" else _impl_weight(impl_score)
         card_disposition = str(sc.get("disposition") or "")
@@ -476,19 +479,18 @@ def build_priority(
                         benefit_source = "llm_resource"
                     else:
                         benefit_source = "llm_est" if share >= k_share else "llm_k"
-                floor = _score_floor(impl_score)
-                if floor > benefit:
-                    benefit = _clip(floor)
-                    benefit_source = "llm_score_floor"
         tau = ACTION_WEIGHTS.get(action, 1.0)
-        score_base = conf * benefit * impl_weight / (1.0 + LAMBDA * rho)
+        score_base = ev * impl_weight / (1.0 + LAMBDA * rho)
         issues.append({
             "issue_id": r["issue_id"], "kind": r["kind"], "verdict": r["verdict"], "source": r["source"],
+            "severity": severity,
             "where": r["where"], "name": r["name"], "evidence": r["evidence"],
-            "action": action, "tau": tau, "queue": "delete" if action == "delete" else "modify",
-            "block_id": bid, "layer": layer, "confidence": conf, "confidence_basis": conf_basis,
+            "evidence_weight": ev, "evidence_basis": ev_basis, "action": action, "tau": tau,
+            "queue": "delete" if action == "delete" else "modify",
+            "block_id": bid, "layer": layer,
             "rho": rho, "risk_parts": risk_parts, "target_k": target_k,
             "k_measured": bool(k_ok), "benefit": round(benefit, 6), "benefit_source": benefit_source,
+            "benefit_note": "仅报告参考，不参与排序",
             "impl_score": impl_score, "impl_weight": impl_weight,
             "card_disposition": card_disposition,
             "score_base": round(score_base, 6), "score": round(tau * score_base, 6),
@@ -496,7 +498,7 @@ def build_priority(
         })
 
     def _queue_key(x: dict) -> tuple:
-        return (-x["score"], -x["confidence"], x["rho"], x["_arrival"])
+        return (-x["evidence_weight"], -x["score"], x["rho"], x["_arrival"])
 
     for q in ("delete", "modify"):
         qrows = sorted((x for x in issues if x["queue"] == q), key=_queue_key)
@@ -506,7 +508,7 @@ def build_priority(
     for i, x in enumerate(issues, 1):
         x["rank"] = i
     apply_seq = sorted(
-        issues, key=lambda x: (0 if x["queue"] == "modify" else 1, -x["score"], x["_arrival"]),
+        issues, key=lambda x: (0 if x["queue"] == "modify" else 1, x["queue_rank"], x["_arrival"]),
     )
     for i, x in enumerate(apply_seq, 1):
         x["apply_order"] = i
@@ -536,7 +538,7 @@ def build_priority(
             **base, "status": "ranked", "issue_ids": [x["issue_id"] for x in bid_issues],
             "issue_count": len(bid_issues), "best_issue": best["issue_id"],
             "best_queue": best["queue"], "best_queue_rank": best["queue_rank"],
-            "confidence": best["confidence"], "score": best["score"],
+            "evidence_weight": best["evidence_weight"], "score": best["score"],
         })
     ranked_blocks.sort(key=lambda x: min(x_i["rank"] for x_i in issue_by_block[x["block_id"]]))
     for i, b in enumerate(ranked_blocks, 1):
@@ -555,11 +557,15 @@ def build_priority(
         "alpha_note": "兼容保留；无证据块不参与排序，alpha 不再给无证据块分数",
         "lambda": LAMBDA,
         "action_weights": ACTION_WEIGHTS,
-        "evidence_tiers": {"hard": 0.90, "strong": 0.75, "medium": 0.60},
+        "evidence_weights": {
+            "hard": EVIDENCE_WEIGHTS["hard"], "superseded": EVIDENCE_WEIGHTS["superseded"],
+            "unreachable": EVIDENCE_WEIGHTS["unreachable"], "unwired": EVIDENCE_WEIGHTS["unwired"],
+            "low_value": EVIDENCE_WEIGHTS["low_value"], "severity": SEVERITY_WEIGHTS,
+        },
         "risk_weights": RISK_WEIGHTS,
         "normalization": modes,
-        "queue_policy": "排序：删除队列在前、改写队列在后（队列内按分数）；应用：改写先于删除（先替换后删除）",
-        "notes": "只排有 S1/S2 证据的问题；无证据块列 unassessed，不用块大小兜底；删除队权重恒 1、收益=程序按 where 行区间实测的 K 占比；改写队权重=1+0.5*(10-impl_score)/10（S2 实现质量分，无分=1），收益=实测 waste_frac 优先，其次方案按问题 id 的 gain：t/l 节省占比与 k_save/基线K 取大者（来源 llm_est / llm_k；gain_kind=resource 的等效折算记 llm_resource；无单条时按同块改写均摊），无实测/估计时用评分补底 0.01*(10-impl_score)/10（来源 llm_score_floor；无评分仍 0）；S1 无用条目恒进删除队，S2 卡片级 disposition 只记为 card_disposition、不改变条目动作；score=tau*confidence*benefit*impl_weight/(1+rho)",
+        "queue_policy": "排序：删除队列在前、改写队列在后（队列内先按 LLM 证据档位 E 再按分数）；应用：改写先于删除（先替换后删除），按队列名次",
+        "notes": "只排有 S1/S2 证据的问题；优先级由大模型判定决定——先按证据档位 E 分档（S1 verdict：superseded/unreachable 0.90、unwired 0.80、low_value 0.55；S2 严重度：high 1.00、medium 0.60、low 0.30；整块硬证据 1.00），档内按 score=tau*E*impl_weight/(1+rho)（改写队 impl_weight=1+0.5*(10-impl_score)/10，删除队恒 1）；实测 K、收益估计与 S3 收益只作报告参考，不参与分数与名次；S1 无用条目恒进删除队，S2 卡片级 disposition 只记为 card_disposition；无证据块列 unassessed；保护块/块外问题进 excluded_issues",
     }
     ranking = [[x["issue_id"], x["queue"], x["score"], x["rank"], x["apply_order"]] for x in issues]
     freeze_src = json.dumps(
@@ -572,8 +578,8 @@ def build_priority(
     for x in issues:
         x.pop("_arrival", None)
     return {
-        "schema": "priority_v5",
-        "formula": "issue-level: score = tau * confidence * benefit * impl_weight / (1+rho); deletes: impl_weight=1, benefit=program-measured K share; rewrites: impl_weight=1+0.5*(10-impl_score)/10, benefit=measured waste_frac or max(llm gain max(t/l share, k_save/k_base) [resource-equivalent labelled llm_resource], 0.01*(10-impl_score)/10); no-evidence blocks unassessed",
+        "schema": "priority_v6",
+        "formula": "issue-level: tiers by LLM evidence E (S1 verdict: hard 1.0, superseded/unreachable 0.9, unwired 0.8, low_value 0.55; S2 severity: high 1.0, medium 0.6, low 0.3), within tier score = tau * E * impl_weight / (1+rho); delete impl_weight=1, rewrite impl_weight=1+0.5*(10-impl_score)/10; measured K and S3 gains are report-only",
         "harness": {
             "map_hash": map_data.get("map_hash", ""),
             "k_before": map_data.get("audit", {}).get("k_total", 0),
@@ -594,14 +600,19 @@ def markdown(data: dict) -> str:
     h = data.get("harness", {})
     p = data.get("params", {})
     lines = [
-        "# 压缩问题排序（v5，证据驱动）", "",
+        "# 压缩问题排序（v6，大模型判定主导）", "",
         f"- 规则：`{data.get('formula', '')}`",
         f"- map_hash：`{h.get('map_hash', '')}`　priority_hash：`{data.get('freeze', {}).get('priority_hash', '')}`",
         f"- 目标：{p.get('goal', 'mix')}　λ={p.get('lambda', LAMBDA)}　{p.get('queue_policy', '')}",
+        f"- 证据档位 E：S1 verdict（superseded/unreachable {EVIDENCE_WEIGHTS['superseded']}，"
+        f"unwired {EVIDENCE_WEIGHTS['unwired']}，low_value {EVIDENCE_WEIGHTS['low_value']}）；"
+        f"S2 严重度（high {SEVERITY_WEIGHTS['high']}，medium {SEVERITY_WEIGHTS['medium']}，"
+        f"low {SEVERITY_WEIGHTS['low']}）；整块硬证据 {EVIDENCE_WEIGHTS['hard']}",
         f"- k_before={h.get('k_before')}，候选块 K 合计={h.get('candidate_k_total')}，"
         f"候选可见 token 估算合计={h.get('candidate_tokens_est_total')}",
         f"- 已排序问题 {len(data.get('issues', []))} 条；未参与排序问题 {len(data.get('excluded_issues', []))} 条；"
         f"未评估块 {len(data.get('unassessed', []))} 个；保护/排除块 {len(data.get('excluded', []))} 个",
+        "- 先按证据档位 E 分档，档内按分数（τ×E×实现权重÷(1+ρ)）；实测K与收益仅为报告参考，不参与排序",
         "",
     ]
     for q, title in (("delete", "删除队列（无用/被取代/判定无效）"), ("modify", "改写队列（低效/重复/空耗）")):
@@ -610,17 +621,19 @@ def markdown(data: dict) -> str:
             continue
         lines += [
             f"## {title}", "",
-            "| 队列名次 | 问题 | 动作 | 类型/判定 | 位置 | 块 | 置信 | 实测K | 收益 | 收益来源 | 质量分 | 权重 | 卡处置 | ρ | 分数 | 依据 |",
-            "|---:|---|---|---|---|---|---:|---:|---:|---|---:|---:|---|---:|---:|---|",
+            "| 队列名次 | 问题 | 动作 | 类型/判定 | 位置 | 块 | 严重度 | 证据E | 质量分 | 权重 | ρ | 分数 | 实测K(参考) | 收益(参考) | 卡处置 | 依据 |",
+            "|---:|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|",
         ]
         for x in sorted(rows, key=lambda y: y.get("queue_rank", 0)):
+            impl = x.get("impl_score")
             lines.append(
                 f"| {x.get('queue_rank')} | {x.get('issue_id')} | {x.get('action')} | "
                 f"{x.get('kind')}/{x.get('verdict')} | {x.get('where')} | {x.get('block_id')} | "
-                f"{x.get('confidence')} | {x.get('target_k')} | {x.get('benefit')} | "
-                f"{x.get('benefit_source')} | {x.get('impl_score') if x.get('impl_score') is not None else '-'} | "
-                f"{x.get('impl_weight')} | {x.get('card_disposition') or '-'} | {x.get('rho')} | "
-                f"{x.get('score')} | {x.get('confidence_basis')} |"
+                f"{x.get('severity') or '-'} | {x.get('evidence_weight')} | "
+                f"{impl if impl is not None else '-'} | {x.get('impl_weight')} | {x.get('rho')} | "
+                f"{x.get('score')} | {x.get('target_k')} | "
+                f"{x.get('benefit')}（{x.get('benefit_source')}） | "
+                f"{x.get('card_disposition') or '-'} | {x.get('evidence_basis')} |"
             )
         lines.append("")
     if data.get("unassessed"):
