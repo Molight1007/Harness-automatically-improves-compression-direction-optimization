@@ -206,3 +206,46 @@ def test_chunk_validator_blocks_missing_split_and_mixed_protection():
     assert any("保护" in e for e in validate(mixed))
     missing = {"blocks": [{"name": "g", "layer": "L2", "atoms": ["a1", "a2"]}]}
     assert any("未被任何块覆盖" in e for e in validate(missing))
+
+
+def test_rewrite_uses_own_issue_gain_and_zero_stays_zero(tmp_path):
+    findings = {"inefficiencies": [
+        {"id": "I1", "kind": "costly", "where": "tools/t.py:10-20", "what": "x", "why": "y"},
+        {"id": "I2", "kind": "costly", "where": "tools/t.py:21-30", "what": "x", "why": "y"},
+    ]}
+    est = score.build_priority(_map(), root=_root(tmp_path), findings=findings,
+                               gains={"I1": {"t_save_frac": 0.05, "l_save_frac": 0.0},
+                                      "I2": {"t_save_frac": 0.0, "l_save_frac": 0.0},
+                                      "B02": {"t_save_frac": 0.3}})
+    i1, i2 = sorted(est["issues"], key=lambda z: z["issue_id"])
+    assert abs(i1["benefit"] - 0.05) < 1e-6 and i1["benefit_source"] == "llm_est"
+    assert i2["benefit"] == 0.0 and i2["benefit_source"] == "unmeasured"
+    assert i1["queue_rank"] == 1 and i2["queue_rank"] == 2
+
+
+def test_score_cli_reads_gains_from_solutions_by_default(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from squeeze import cli
+
+    root = _root(tmp_path)
+    out = tmp_path / "run"
+    out.mkdir()
+    (out / "00_block_map.json").write_text(json.dumps(_map(), ensure_ascii=False), encoding="utf-8")
+    (out / "02_impl_findings.json").write_text(json.dumps({"inefficiencies": [
+        {"id": "I1", "kind": "costly", "where": "tools/t.py:10-30", "what": "x", "why": "y"},
+    ]}, ensure_ascii=False), encoding="utf-8")
+    (out / "03_solutions.json").write_text(json.dumps({"solutions": [
+        {"problem_id": "I1", "type": "rewrite",
+         "targets": [{"path": "tools/t.py", "symbol": "t", "start": 10, "end": 30}],
+         "gain_est": {"k_save": 2, "t_save_frac": 0.05, "l_save_frac": 0.0, "basis": "b"}},
+    ]}, ensure_ascii=False), encoding="utf-8")
+    args = SimpleNamespace(
+        agent_dir=str(root), out=str(out), map=None, goal="mix", alpha=0.5,
+        gains=None, costs=None, entry=None, audit=None, findings=None, metrics=None,
+        baseline_k=32, baseline_tokens=None, baseline_seconds=None,
+    )
+    assert cli.cmd_score(args) == 0
+    data = json.loads((out / "05_priority.json").read_text(encoding="utf-8"))
+    x = data["issues"][0]
+    assert abs(x["benefit"] - 0.05) < 1e-6 and x["benefit_source"] == "llm_est"

@@ -54,29 +54,43 @@ def block_of_solution(sol: dict, map_data: dict, scores: dict | None = None) -> 
 
 
 def gains_from_solutions(map_data: dict, solutions: list[dict]) -> dict[str, dict]:
-    """Sum per-solution LLM gain estimates onto the block they touch (source=llm_est).
+    """LLM gain estimates from S3 solutions, keyed by problem_id and by block id.
 
-    Delete solutions are skipped: delete benefit is measured from targets, not self-reported.
+    Each non-delete solution yields its own problem_id entry (zeros when gain_est is absent,
+    so a zero-gain issue never inherits a block share); block entries sum the same estimates
+    as a fallback for callers that pass block-level gains. Delete solutions are skipped.
     """
     out: dict[str, dict] = {}
     for sol in solutions:
         if str(sol.get("type") or "").lower() == "delete":
             continue
-        g = sol.get("gain_est")
-        if not isinstance(g, dict):
+        raw = sol.get("gain_est")
+        g = raw if isinstance(raw, dict) else {}
+        est = {
+            "k_save": int(g.get("k_save") or 0),
+            "t_save_frac": max(-1.0, min(1.0, float(g.get("t_save_frac") or 0))),
+            "l_save_frac": max(-1.0, min(1.0, float(g.get("l_save_frac") or 0))),
+            "basis": str(g.get("basis") or "")[:400],
+            "source": "llm_est",
+        }
+        pid = str(sol.get("problem_id") or "").strip()
+        if pid:
+            out[pid] = dict(est)
+        if not isinstance(raw, dict):
             continue
         bid = block_of_solution(sol, map_data)
         if not bid:
             continue
         agg = out.setdefault(bid, {"k_save": 0, "t_save_frac": 0.0, "l_save_frac": 0.0,
                                    "basis": [], "source": "llm_est"})
-        agg["k_save"] += int(g.get("k_save") or 0)
-        agg["t_save_frac"] = max(-1.0, min(1.0, agg["t_save_frac"] + float(g.get("t_save_frac") or 0)))
-        agg["l_save_frac"] = max(-1.0, min(1.0, agg["l_save_frac"] + float(g.get("l_save_frac") or 0)))
-        if g.get("basis"):
-            agg["basis"].append(str(g["basis"])[:120])
+        agg["k_save"] += est["k_save"]
+        agg["t_save_frac"] = max(-1.0, min(1.0, agg["t_save_frac"] + est["t_save_frac"]))
+        agg["l_save_frac"] = max(-1.0, min(1.0, agg["l_save_frac"] + est["l_save_frac"]))
+        if est["basis"]:
+            agg["basis"].append(est["basis"][:120])
     for v in out.values():
-        v["basis"] = "；".join(v["basis"][:4])[:400]
+        if isinstance(v.get("basis"), list):
+            v["basis"] = "；".join(v["basis"][:4])[:400]
     return out
 
 

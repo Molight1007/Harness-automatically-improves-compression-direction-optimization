@@ -130,3 +130,19 @@ def test_hard_evidence_from_orphan_files_and_conflict_check():
     other = {"problem_id": "U2",
              "targets": [{"path": "tools/t.py", "symbol": "t", "start": 12, "end": 20}]}
     assert budget.conflicts_with_applied(other, applied) == "U1"
+
+
+def test_gain_estimates_have_per_issue_entries():
+    m = _map()
+    sols = [
+        {"problem_id": "I1", "type": "rewrite",
+         "targets": [{"path": "coding_agent.py", "symbol": "loop", "start": 5, "end": 10}],
+         "gain_est": {"k_save": 4, "t_save_frac": 0.05, "l_save_frac": 0.0, "basis": "少重试"}},
+        {"problem_id": "I2", "type": "rewrite",
+         "targets": [{"path": "coding_agent.py", "symbol": "loop", "start": 5, "end": 10}],
+         "gain_est": None},
+    ]
+    gains = budget.gains_from_solutions(m, sols)
+    assert abs(gains["I1"]["t_save_frac"] - 0.05) < 1e-9 and gains["I1"]["source"] == "llm_est"
+    assert gains["I2"]["t_save_frac"] == 0.0 and gains["I2"]["l_save_frac"] == 0.0
+    assert abs(gains["B03"]["t_save_frac"] - 0.05) < 1e-9

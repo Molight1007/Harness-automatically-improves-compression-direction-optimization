@@ -322,6 +322,15 @@ def cmd_score(args: argparse.Namespace) -> int:
         except (OSError, json.JSONDecodeError) as exc:
             print(f"cannot read metrics json: {exc}", file=sys.stderr)
             return 2
+    if gains is None and map_data is not None:
+        spath = out / "03_solutions.json"
+        if spath.exists():
+            try:
+                sj = json.loads(spath.read_text(encoding="utf-8"))
+                if isinstance(sj, dict):
+                    gains = budget.gains_from_solutions(map_data, sj.get("solutions") or [])
+            except (OSError, json.JSONDecodeError):
+                gains = None
     data = scoring.build_priority(
         map_data, root=root, baselines=baselines, audit=audit_data, findings=findings,
         goal=args.goal, alpha=args.alpha, gains=gains, hard_ids=hard_ids, costs=costs,

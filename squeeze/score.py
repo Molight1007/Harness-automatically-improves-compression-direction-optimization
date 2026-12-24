@@ -257,8 +257,9 @@ def build_priority(
 ) -> dict:
     """Rank S1/S2 issues, not blocks; no-evidence blocks stay unassessed.
 
-    delete score = confidence * program-measured K share / (1+rho); rewrite uses measured
-    waste_frac (metrics) or block gain t/l, else 0. alpha/goal/costs kept for API compatibility.
+    delete score = confidence * program-measured K share / (1+rho); rewrite benefit = measured
+    waste_frac, else the issue's own gain t/l, else block gain split across its rewrites, else 0.
+    alpha/goal/costs kept for API compatibility.
     """
     goal = str(goal or "mix").lower()
     goal = goal if goal in GOALS else "mix"
@@ -332,10 +333,14 @@ def build_priority(
                 benefit = _clip(wf)
                 benefit_source = "measured_waste"
             else:
-                g = gain_map.get(bid) or {}
+                g = gain_map.get(r["issue_id"])
+                div = 1
+                if not isinstance(g, dict):
+                    g = gain_map.get(bid) or {}
+                    div = max(1, rewrite_count.get(bid, 1))
                 share = max(0.0, float(g.get("t_save_frac") or 0.0), float(g.get("l_save_frac") or 0.0))
                 if share > 0:
-                    benefit = _clip(share / max(1, rewrite_count.get(bid, 1)))
+                    benefit = _clip(share / div)
                     benefit_source = "llm_est"
         tau = ACTION_WEIGHTS.get(action, 1.0)
         score_base = conf * benefit / (1.0 + LAMBDA * rho)
@@ -414,7 +419,7 @@ def build_priority(
         "risk_weights": RISK_WEIGHTS,
         "normalization": modes,
         "queue_policy": "排序：删除队列在前、改写队列在后（队列内按分数）；应用：改写先于删除（先替换后删除）",
-        "notes": "只排有 S1/S2 证据的问题；无证据块列 unassessed，不用块大小兜底；删除收益=程序按 where 行区间实测的 K 占比；改写收益=实测 waste_frac 优先，其次方案 gain 的 t/l 节省，否则 0（按置信度与风险排）；score=tau*confidence*benefit/(1+rho)",
+        "notes": "只排有 S1/S2 证据的问题；无证据块列 unassessed，不用块大小兜底；删除收益=程序按 where 行区间实测的 K 占比；改写收益=实测 waste_frac 优先，其次方案按问题 id 的 gain 的 t/l 节省（无单条时按同块改写均摊），否则 0（按置信度与风险排）；score=tau*confidence*benefit/(1+rho)",
     }
     ranking = [[x["issue_id"], x["queue"], x["score"], x["rank"], x["apply_order"]] for x in issues]
     freeze_src = json.dumps(
